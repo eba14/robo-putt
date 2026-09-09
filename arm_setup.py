@@ -1,10 +1,13 @@
 import pybullet as p
 import pybullet_data
 
-def setup_simulation():
+def setup_simulation(includeTable=True, backgroundColor=(0.85, 0.88, 0.92), groundColor=None,
+                      extraConnectOptions=""):
+    br, bg, bb = backgroundColor
     physicsClient = p.connect(
         p.GUI,
-        options="--background_color_red=0.85 --background_color_green=0.88 --background_color_blue=0.92",
+        options=(f"--background_color_red={br} --background_color_green={bg} "
+                 f"--background_color_blue={bb}{extraConnectOptions}"),
     )
     p.setAdditionalSearchPath(pybullet_data.getDataPath())
     p.setGravity(0, 0, -9.8)
@@ -23,6 +26,9 @@ def setup_simulation():
     )
 
     planeId = p.loadURDF("plane.urdf")
+    if groundColor is not None:
+        gr, gg, gbCol = groundColor
+        p.changeVisualShape(planeId, -1, rgbaColor=[gr, gg, gbCol, 1])
 
     # Floor grid markers -- a simple 1m x 1m reference grid drawn on the
     # ground plane, purely visual, helps gauge scale/distance in screenshots.
@@ -52,14 +58,15 @@ def setup_simulation():
     # A small table off to the side, within view, as a scene prop the arm
     # isn't interacting with yet but reads as "a workspace" rather than an
     # empty plane. Bundled sample asset from pybullet_data.
-    try:
-        p.loadURDF("table/table.urdf", basePosition=[0.6, 0.5, 0.0],
-                   baseOrientation=p.getQuaternionFromEuler([0, 0, 1.5708]),
-                   globalScaling=0.5)
-    except p.error:
-        # Some pybullet_data versions don't ship table.urdf under this exact
-        # path -- scene still works fine without it, this prop is optional.
-        pass
+    if includeTable:
+        try:
+            p.loadURDF("table/table.urdf", basePosition=[0.6, 0.5, 0.0],
+                       baseOrientation=p.getQuaternionFromEuler([0, 0, 1.5708]),
+                       globalScaling=0.5)
+        except p.error:
+            # Some pybullet_data versions don't ship table.urdf under this exact
+            # path -- scene still works fine without it, this prop is optional.
+            pass
 
     # Raise the arm's own base onto the pedestal so it visually sits on it.
     armId = p.loadURDF("kuka_iiwa/model.urdf", basePosition=[0, 0, pedestalHeight],

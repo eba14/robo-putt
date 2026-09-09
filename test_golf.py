@@ -1,0 +1,459 @@
+"""
+Unit tests for the Robo-Putt mini-golf mode.
+
+Run with:  python -m unittest test_golf -v
+
+scores.py and course.py are plain Python (no pybullet dependency), so
+those tests always run. golf_game.py imports pybullet at module level, so
+the physics-dependent tests are skipped automatically if pybullet isn't
+importable in the current environment (it needs the `robotsim` conda env
+on this machine -- pybullet has no Windows pip wheels for modern Python).
+"""
+import math
+import os
+import tempfile
+import unittest
+
+import course
+from course import HOLES, BALL_RADIUS, STAGE_TEE_XY, MIN_HOLE_DISTANCE
+import scores as scores_module
+
+try:
+    import pybullet as p
+    import pybullet_data
+    import golf_game as gg
+    import ball as ball_module
+    import course_builder
+    import robot_motion
+    import hud as hud_module
+    from arm_controller import build_controllers
+    from camera import CameraController
+    PYBULLET_AVAILABLE = True
+except ImportError:
+    PYBULLET_AVAILABLE = False
+
+
+class TestCourseLayout(unittest.TestCase):
+    """course.py is the single source of truth for hole placement -- these
+    catch a hole being too close/too small/duplicated without needing to
+    run the simulator at all."""
+
+    def test_six_holes(self):
+        self.assertEqual(len(HOLES), 6)
+
+    def test_names_unique(self):
+        names = [h["name"] for h in HOLES]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_required_keys_present(self):
+        for hole in HOLES:
+            for key in ("name", "distance", "angleDeg", "radius", "difficulty"):
+                self.assertIn(key, hole, msg=f"{hole.get('name')} missing '{key}'")
+
+    def test_holes_are_far_enough_apart_from_tee(self):
+        # This is the concrete, testable form of "holes need to be
+        # separate/farther apart" -- each one has to clear a minimum
+        # tee-to-hole distance, not be crammed close together.
+        for hole in HOLES:
+            self.assertGreaterEqual(hole["distance"], MIN_HOLE_DISTANCE,
+                                     msg=f"{hole['name']} is too close to the tee")
+
+    def test_radius_bigger_than_ball(self):
+        for hole in HOLES:
+            self.assertGreater(hole["radius"], BALL_RADIUS,
+                                msg=f"{hole['name']}'s cup is smaller than the ball")
+
+    def test_difficulty_values_valid(self):
+        for hole in HOLES:
+            self.assertIn(hole["difficulty"], ("easy", "medium", "hard"))
+
+    def test_distances_roughly_increase_with_difficulty(self):
+        easy = [h["distance"] for h in HOLES if h["difficulty"] == "easy"]
+        hard = [h["distance"] for h in HOLES if h["difficulty"] == "hard"]
+        self.assertTrue(easy and hard)
+        self.assertLess(max(easy), min(hard),
+                         msg="hard holes should be farther than easy holes")
+
+
+class TestScores(unittest.TestCase):
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        os.remove(self.path)  # start from "file doesn't exist yet"
+
+    def tearDown(self):
+        if os.path.exists(self.path):
+            os.remove(self.path)
+
+    def test_load_defaults_when_missing(self):
+        data = scores_module.load_scores(self.path)
+        self.assertIsNone(data["best_total_strokes"])
+        self.assertIsNone(data["best_total_time_seconds"])
+        self.assertEqual(data["holes"], {})
+
+    def test_save_and_load_roundtrip(self):
+        data = scores_module.load_scores(self.path)
+        data = scores_module.update_if_better(data, 12, 45.3, {"Hole 1": (2, 8.1)})
+        scores_module.save_scores(data, self.path)
+        reloaded = scores_module.load_scores(self.path)
+        self.assertEqual(reloaded["best_total_strokes"], 12)
+        self.assertEqual(reloaded["holes"]["Hole 1"]["best_strokes"], 2)
+
+    def test_worse_round_does_not_overwrite_total_best(self):
+        data = scores_module.load_scores(self.path)
+        data = scores_module.update_if_better(data, 10, 40.0, {"Hole 1": (2, 8.0)})
+        data = scores_module.update_if_better(data, 15, 60.0, {"Hole 1": (3, 12.0)})
+        self.assertEqual(data["best_total_strokes"], 10)
+
+    def test_per_hole_best_improves_independently_of_total(self):
+        data = scores_module.load_scores(self.path)
+        data = scores_module.update_if_better(data, 10, 40.0, {"Hole 1": (3, 12.0), "Hole 2": (3, 12.0)})
+        # total round is worse (15 > 10) but Hole 2 individually improved (2 < 3)
+        data = scores_module.update_if_better(data, 15, 60.0, {"Hole 1": (5, 20.0), "Hole 2": (2, 6.0)})
+        self.assertEqual(data["best_total_strokes"], 10)
+        self.assertEqual(data["holes"]["Hole 1"]["best_strokes"], 3)
+        self.assertEqual(data["holes"]["Hole 2"]["best_strokes"], 2)
+
+    def test_equal_total_strokes_does_not_count_as_improvement(self):
+        data = scores_module.load_scores(self.path)
+        data = scores_module.update_if_better(data, 10, 40.0, {})
+        data = scores_module.update_if_better(data, 10, 999.0, {})
+        # strict "<" comparison -- an equal-strokes round shouldn't clobber time
+        self.assertEqual(data["best_total_time_seconds"], 40.0)
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestPowerToSpeed(unittest.TestCase):
+    def test_zero_power_is_minimum_speed(self):
+        self.assertAlmostEqual(ball_module.power_to_speed(0.0), ball_module.MIN_PUTT_SPEED)
+
+    def test_full_power_is_maximum_speed(self):
+        self.assertAlmostEqual(ball_module.power_to_speed(1.0), ball_module.MAX_PUTT_SPEED)
+
+    def test_monotonically_increasing(self):
+        speeds = [ball_module.power_to_speed(p_) for p_ in (0.0, 0.25, 0.5, 0.75, 1.0)]
+        self.assertEqual(speeds, sorted(speeds))
+        self.assertLess(speeds[0], speeds[-1])
+
+    def test_out_of_range_power_is_clamped(self):
+        self.assertAlmostEqual(ball_module.power_to_speed(-1.0), ball_module.MIN_PUTT_SPEED)
+        self.assertAlmostEqual(ball_module.power_to_speed(5.0), ball_module.MAX_PUTT_SPEED)
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestHoleGeometry(unittest.TestCase):
+    def test_zero_angle_points_along_positive_x(self):
+        hole = {"distance": 0.5, "angleDeg": 0}
+        hx, hy = course_builder.hole_world_position(hole, teeXY=(0.0, 0.0))
+        self.assertAlmostEqual(hx, 0.5)
+        self.assertAlmostEqual(hy, 0.0, places=6)
+
+    def test_distance_from_tee_matches_spec(self):
+        for hole in HOLES:
+            hx, hy = course_builder.hole_world_position(hole, teeXY=(0.0, 0.0))
+            self.assertAlmostEqual(math.hypot(hx, hy), hole["distance"], places=6)
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestSinkDetection(unittest.TestCase):
+    def test_inside_radius_and_slow_is_sunk(self):
+        self.assertTrue(ball_module.is_sunk((0.01, 0.0), (0.0, 0.0), holeRadius=0.05, speed=0.1))
+
+    def test_outside_radius_is_not_sunk(self):
+        self.assertFalse(ball_module.is_sunk((0.2, 0.0), (0.0, 0.0), holeRadius=0.05, speed=0.1))
+
+    def test_inside_radius_but_too_fast_is_not_sunk(self):
+        # a ball screaming through the cup's footprint shouldn't count as sunk
+        self.assertFalse(ball_module.is_sunk((0.01, 0.0), (0.0, 0.0), holeRadius=0.05, speed=5.0))
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestObstacleGaps(unittest.TestCase):
+    """Regression coverage for the "Hole 5 is stuck" bug: a centered
+    obstacle with a half-length large enough to leave less than a ball's
+    width of clearance on either side. safe_obstacle_length() /
+    safe_island_radius() are supposed to make that geometrically
+    impossible, no matter what course.py asks for."""
+
+    LANE_HALF_WIDTH = 0.5   # an arbitrary fixed width for the generic parametrized checks below
+
+    def _clear_gap(self, lateralOffset, requestedLength, laneHalfWidth=LANE_HALF_WIDTH):
+        """The clear width on the open side of the lane, using the exact
+        same geometry build_hole_course places a wall with: it spans
+        [lateralOffset - length, lateralOffset + length] across the lane,
+        which itself spans [-laneHalfWidth, +laneHalfWidth]."""
+        length = course_builder.safe_obstacle_length(lateralOffset, requestedLength, laneHalfWidth)
+        if lateralOffset >= 0:
+            return (lateralOffset - length) - (-laneHalfWidth)   # open side is the near-edge
+        return laneHalfWidth - (lateralOffset + length)           # open side is the far-edge
+
+    def _island_clear_gap(self, requestedRadius, laneHalfWidth):
+        """The clear width on *either* side of a centered island obstacle."""
+        radius = course_builder.safe_island_radius(requestedRadius, laneHalfWidth)
+        return laneHalfWidth - radius
+
+    def test_centered_obstacle_still_leaves_minimum_gap(self):
+        # this is exactly the shape of the original Hole 5 bug: offset 0,
+        # a requested length that would otherwise choke the whole lane
+        gap = self._clear_gap(lateralOffset=0.0, requestedLength=0.11)
+        self.assertGreaterEqual(gap, course_builder.MIN_OBSTACLE_GAP - 1e-9)
+
+    def test_offset_obstacle_leaves_at_least_the_minimum_gap(self):
+        for lateralOffset in (0.05, 0.08, 0.10, -0.05, -0.09):
+            for requestedLength in (0.05, 0.08, 0.11, 0.15, 0.30):
+                gap = self._clear_gap(lateralOffset, requestedLength)
+                self.assertGreaterEqual(gap, course_builder.MIN_OBSTACLE_GAP - 1e-9,
+                                         msg=f"offset={lateralOffset} requested={requestedLength} -> gap={gap}")
+
+    def test_island_obstacle_leaves_at_least_the_minimum_gap_on_both_sides(self):
+        for laneHalfWidth in (0.4, 0.5, 0.65):
+            for requestedRadius in (0.1, 0.18, 0.3, 0.6):
+                gap = self._island_clear_gap(requestedRadius, laneHalfWidth)
+                self.assertGreaterEqual(gap, course_builder.MIN_OBSTACLE_GAP - 1e-9,
+                                         msg=f"laneHalfWidth={laneHalfWidth} requested={requestedRadius} -> gap={gap}")
+
+    def test_all_course_obstacles_leave_a_passable_gap(self):
+        for hole in HOLES:
+            laneHalfWidth = hole.get("laneHalfWidth", course.DEFAULT_LANE_HALF_WIDTH)
+            for obstacle in hole.get("obstacles", []):
+                if obstacle.get("shape") == "island":
+                    gap = self._island_clear_gap(obstacle.get("radius", 0.15), laneHalfWidth)
+                else:
+                    gap = self._clear_gap(obstacle.get("lateralOffset", 0.15), obstacle.get("length", 0.15),
+                                           laneHalfWidth)
+                self.assertGreaterEqual(gap, course_builder.MIN_OBSTACLE_GAP - 1e-9,
+                                         msg=f"{hole['name']}'s obstacle at {obstacle['at']} is too tight")
+
+    def test_funnel_gate_leaves_a_wide_gap(self):
+        # Hole 5 ("The Funnel") deliberately places two wall obstacles at
+        # the *same* "at" fraction, facing each other -- safe_obstacle_length
+        # only checks each wall against the lane boundary, not against each
+        # other, so this pairing needs its own explicit check that the gate
+        # between them (not just each wall's own open side) is passable.
+        funnelHole = next(h for h in HOLES if h["name"] == "The Funnel")
+        laneHalfWidth = funnelHole.get("laneHalfWidth", course.DEFAULT_LANE_HALF_WIDTH)
+        gateObstacles = [o for o in funnelHole["obstacles"] if o["at"] == funnelHole["obstacles"][0]["at"]]
+        self.assertEqual(len(gateObstacles), 2, "expected a facing pair of obstacles at the same position")
+
+        spans = []
+        for obstacle in gateObstacles:
+            length = course_builder.safe_obstacle_length(obstacle["lateralOffset"], obstacle["length"], laneHalfWidth)
+            offset = obstacle["lateralOffset"]
+            spans.append((offset - length, offset + length))  # (near edge, far edge), lateral coords
+
+        # The gate opening is the gap between the two walls' inner (facing)
+        # edges: the higher-offset wall's near edge, minus the lower-offset
+        # wall's far edge.
+        leftSpan, rightSpan = sorted(spans)
+        gateWidth = rightSpan[0] - leftSpan[1]
+        self.assertGreaterEqual(gateWidth, course_builder.MIN_OBSTACLE_GAP - 1e-9,
+                                 msg=f"funnel gate spans={spans}, computed gateWidth={gateWidth}")
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestPuttPhysics(unittest.TestCase):
+    """Physics-in-the-loop tests, headless (p.DIRECT, no window, no
+    real-time sleep). This is what actually verifies the reliability fix:
+    a deterministic launch velocity means a dead-on, in-range putt sinks
+    every time, with no dependency on incidental contact timing."""
+
+    def setUp(self):
+        gg.time.sleep = lambda *_a, **_k: None  # run at full speed, headless
+        p.connect(p.DIRECT)
+        p.setAdditionalSearchPath(pybullet_data.getDataPath())
+        p.setGravity(0, 0, -9.8)
+        p.setTimeStep(1.0 / 240.0)
+        p.loadURDF("plane.urdf")
+
+    def tearDown(self):
+        p.disconnect()
+
+    def _roll_and_measure(self, speed):
+        ballId = ball_module.spawn_ball((0.0, 0.0))
+        p.resetBaseVelocity(ballId, linearVelocity=[speed, 0, 0])
+        for step in range(3000):
+            p.stepSimulation()
+            if ball_module.ball_speed(ballId) < gg.STOP_SPEED and step > 20:
+                break
+        finalPos, _ = p.getBasePositionAndOrientation(ballId)
+        p.removeBody(ballId)
+        return finalPos[0]
+
+    def test_straight_full_power_putt_at_measured_distance_sinks(self):
+        # Measure how far full power actually rolls, then confirm a hole
+        # placed exactly there sinks it -- avoids hardcoding a distance
+        # that goes stale whenever MAX_PUTT_SPEED is recalibrated.
+        rollDistance = self._roll_and_measure(ball_module.power_to_speed(1.0))
+        holeXY = (rollDistance, 0.0)
+
+        ballId = ball_module.spawn_ball((0.0, 0.0))
+        p.resetBaseVelocity(ballId, linearVelocity=[ball_module.power_to_speed(1.0), 0, 0])
+        sunk = False
+        for step in range(3000):
+            p.stepSimulation()
+            pos, _ = p.getBasePositionAndOrientation(ballId)
+            speed = ball_module.ball_speed(ballId)
+            if ball_module.is_sunk(pos, holeXY, holeRadius=0.05, speed=speed):
+                sunk = True
+                break
+            if speed < gg.STOP_SPEED and step > 20:
+                break
+        self.assertTrue(sunk, "a dead-on full-power putt at the calibrated distance should sink")
+
+    def test_max_power_reaches_the_longest_hole(self):
+        longestHoleDistance = max(h["distance"] for h in HOLES)
+        rollDistance = self._roll_and_measure(ball_module.power_to_speed(1.0))
+        self.assertGreaterEqual(rollDistance, longestHoleDistance,
+                                 "full power should be able to cover the longest hole in one putt")
+
+    def test_minimum_power_is_a_gentle_tap(self):
+        rollDistance = self._roll_and_measure(ball_module.power_to_speed(0.0))
+        self.assertLess(rollDistance, 0.15, "minimum power should be a gentle tap, not a real putt")
+
+    def test_equal_power_steps_give_roughly_equal_distance_steps(self):
+        # Regression coverage for "hard vs soft shots aren't accurate": with
+        # a naive linear power->speed mapping, equal power increments swung
+        # the ball much farther at high power than at low power (distance
+        # is roughly quadratic in speed). Verify against the REAL simulated
+        # ball, not just re-derive power_to_speed's own formula -- that
+        # would just prove the algebra is self-consistent, not that it
+        # behaves the way it's supposed to in the actual physics.
+        powers = [0.0, 0.25, 0.5, 0.75, 1.0]
+        distances = [self._roll_and_measure(ball_module.power_to_speed(p_)) for p_ in powers]
+        stepSizes = [distances[i + 1] - distances[i] for i in range(len(distances) - 1)]
+        avgStep = sum(stepSizes) / len(stepSizes)
+        for step in stepSizes:
+            self.assertAlmostEqual(step, avgStep, delta=avgStep * 0.35,
+                                    msg=f"distances={distances}, stepSizes={stepSizes}")
+
+    def test_wall_bounce_is_not_sticky(self):
+        # Regression coverage for "feels very sticky to walls": a ball
+        # glancing off a wall at an angle should retain a meaningful
+        # fraction of its tangential (along-the-wall) motion, not stop
+        # dead the instant it touches the wall.
+        from course_builder import spawn_wall
+        wallId = spawn_wall([1.0, 0, 0.05], [0.02, 1.0, 0.05], yawDeg=0, restitution=0.4)
+        p.changeDynamics(wallId, -1, lateralFriction=0.4, restitution=0.4)
+
+        ballId = ball_module.spawn_ball((0.0, 0.0))
+        angle = math.radians(30)
+        incidentSpeed = 3.0
+        p.resetBaseVelocity(ballId, linearVelocity=[incidentSpeed * math.cos(angle),
+                                                      incidentSpeed * math.sin(angle), 0])
+        for _ in range(600):
+            p.stepSimulation()
+        finalPos, _ = p.getBasePositionAndOrientation(ballId)
+        p.removeBody(ballId)
+        p.removeBody(wallId)
+
+        # started at y=0, heading into a wall at x=1.0 -- a natural glance
+        # should carry it well past y=0.5 along the wall, not stop near y=0
+        self.assertGreater(finalPos[1], 0.5,
+                            msg=f"ball only slid to y={finalPos[1]:.3f} along the wall -- looks stuck, not glancing")
+
+    def _head_on_rebound(self, incidentSpeed):
+        from course_builder import spawn_wall
+        wallId = spawn_wall([1.0, 0, 0.05], [0.02, 1.0, 0.05], yawDeg=0, restitution=0.4)
+        p.changeDynamics(wallId, -1, lateralFriction=0.4, restitution=0.4)
+        ballId = ball_module.spawn_ball((0.0, 0.0))
+        p.resetBaseVelocity(ballId, linearVelocity=[incidentSpeed, 0, 0])
+        hitWall = False
+        maxRebound = 0.0
+        for _ in range(400):
+            p.stepSimulation()
+            pos, _ = p.getBasePositionAndOrientation(ballId)
+            vel, _ = p.getBaseVelocity(ballId)
+            if pos[0] > 0.9:
+                hitWall = True
+            if hitWall and vel[0] < 0:
+                maxRebound = max(maxRebound, -vel[0])
+        p.removeBody(ballId)
+        p.removeBody(wallId)
+        return maxRebound
+
+    def test_wall_bounce_scales_with_impact_force(self):
+        # Regression coverage for "doesn't move to the opposite direction
+        # much despite harder force": a near-zero ball restitution
+        # suppressed almost all rebound regardless of the *wall's*
+        # restitution (Bullet combines both bodies' restitution, so a
+        # near-zero value on either one crushes the bounce) -- a soft tap
+        # and a full-power slam into a wall looked almost identical.
+        # Verify the rebound actually grows with incident speed now, and
+        # is a real, non-trivial fraction of it at speed, not just
+        # "nonzero".
+        gentle = self._head_on_rebound(1.5)
+        hard = self._head_on_rebound(6.35)
+        self.assertGreater(hard, gentle * 2,
+                            msg=f"gentle-hit rebound={gentle:.3f}, hard-hit rebound={hard:.3f} -- "
+                                "should scale with impact force, not stay flat")
+        self.assertGreater(hard / 6.35, 0.15,
+                            msg=f"hard-hit rebound ratio only {hard/6.35:.3f} -- still feels dead against a wall")
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestFullRoundIntegration(unittest.TestCase):
+    """Runs every hole end-to-end (base repositioning, swing animation,
+    course build/teardown) with scripted aim/power standing in for
+    keyboard input, headless. Verifies nothing crashes and that
+    strokes/give-up bookkeeping is sane across all 6 separate courses."""
+
+    def setUp(self):
+        gg.time.sleep = lambda *_a, **_k: None
+        self._real_aim_phase = gg.aim_phase
+        self._real_power_phase = gg.power_phase
+
+        def scripted_aim(ballXY, holeXY, dt, hudIds, camera):
+            return math.atan2(holeXY[1] - ballXY[1], holeXY[0] - ballXY[0])
+
+        def scripted_power(ballXY, angle, dt, hudIds, camera):
+            return 1.0  # always full power -- worst case for "does it ever crash"
+
+        gg.aim_phase = scripted_aim
+        gg.power_phase = scripted_power
+
+        p.connect(p.DIRECT)
+        p.setAdditionalSearchPath(pybullet_data.getDataPath())
+        p.setGravity(0, 0, -9.8)
+        p.setTimeStep(1.0 / 240.0)
+        p.loadURDF("plane.urdf")
+        self.armId = p.loadURDF("kuka_iiwa/model.urdf", basePosition=[0, 0, robot_motion.BASE_HEIGHT],
+                                 useFixedBase=True)
+        self.numJoints = p.getNumJoints(self.armId)
+        for i in range(self.numJoints):
+            p.setJointMotorControl2(self.armId, i, p.VELOCITY_CONTROL, force=0)
+        self.controllers = build_controllers()
+        self.dt = 1.0 / 240.0
+        self.restPose, lo, hi, ranges = robot_motion.compute_rest_pose(
+            self.armId, self.numJoints, target=[robot_motion.STANCE_DISTANCE * 0.6, 0, 0.30])
+        self.ikBias = (self.restPose, lo, hi, ranges)
+        self.camera = CameraController()
+        robot_motion.return_to_rest(self.armId, self.numJoints, self.controllers, self.dt, self.restPose,
+                                     self.camera)
+
+    def tearDown(self):
+        gg.aim_phase = self._real_aim_phase
+        gg.power_phase = self._real_power_phase
+        p.disconnect()
+
+    def test_all_holes_playable_without_crashing(self):
+        hudIds = hud_module.new_hud_ids()
+        startTime = 0.0
+        for holeIndex, hole in enumerate(HOLES):
+            teeXY = STAGE_TEE_XY
+            holeXY = course_builder.hole_world_position(hole, teeXY)
+            bodyIds = course_builder.build_hole_course(hole, holeIndex, teeXY, holeXY)
+
+            sunk, strokes = gg.attempt_hole(
+                self.armId, self.numJoints, self.controllers, self.dt, hole, teeXY, holeXY,
+                self.restPose, self.ikBias, hudIds, None, startTime, self.camera,
+            )
+
+            self.assertGreaterEqual(strokes, 1)
+            self.assertLessEqual(strokes, gg.MAX_STROKES)
+            self.assertIsInstance(sunk, bool)
+
+            course_builder.teardown_course(bodyIds, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
