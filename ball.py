@@ -125,7 +125,17 @@ def distance_xy(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
-def is_sunk(ballPos, holeXY, holeRadius, speed, speedLimit=0.4):
+def is_sunk(ballPos, holeXY, holeRadius, speed, speedLimit=1.5):
+    """A ball whose center is over the cup, below speedLimit, sinks the very
+    instant that's true -- attempt_hole's settle loop checks this every
+    simulation step, so there's no separate "wait for it to stop first"
+    gate. speedLimit=1.5 (raised from an original 0.4) is deliberately
+    generous: a soft-to-moderate putt that rolls over the hole should drop
+    in the moment it crosses, matching how a slower/well-judged shot reads
+    to a player, while a ball still screaming through at or near full
+    launch speed (MAX_PUTT_SPEED, ~7.4) skips over it rather than counting
+    as a lucky make -- that's what keeps power/touch meaningful rather than
+    making every dead-straight full-power shot an automatic sink."""
     return distance_xy(ballPos, holeXY) < holeRadius and speed < speedLimit
 
 

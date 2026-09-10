@@ -31,23 +31,28 @@ env (see below); the score/course tests run in any plain Python.
 
 ## Robo-Putt
 
-Click the PyBullet window first so it has keyboard focus. Per putt, two explicit steps:
+Click the PyBullet window first so it has keyboard/mouse focus. A title screen greets
+you first ("Press ENTER to start") -- the round timer doesn't start until you do, so
+take a moment to get oriented with the camera. Each hole then opens with a brief title
+card (hole number, name, par) before play begins.
+
+Per putt, two explicit steps:
 
 1. **Aim**: `Left`/`Right` arrows adjust direction (offset from the auto-suggested line
    to the hole), `Enter`/`Space` confirms.
 2. **Power**: `Up`/`Down` arrows adjust a power bar (hold `Left`/`Right` at the same time
    for finer adjustment), `Enter`/`Space` confirms and putts.
 
-**Camera** (works at any point during your turn): `Home`/`End` orbit, `Insert`/`Delete`
-tilt, `Page Up`/`Page Down` zoom, `Backspace` resets to the current hole's default
-framing. Deliberately not plain letter keys -- PyBullet's GUI has its own hardcoded,
-undocumented debug shortcuts on letters like `w` (wireframe overlay), `a` (collision
-boxes), and `j`/`k`/`l` (joint/link frames) that fire at the renderer level no matter
-what this game does with `p.getKeyboardEvents()`, so any letter choice risks silently
-colliding with one. This replaces the mouse for camera control (a keyboard scheme that's
-actually reliable beats mouse-drag orbiting that isn't) -- the view re-centers on each
-new hole automatically but keeps whatever angle you last set, so it stops fighting you
-hole to hole.
+**Camera** (works at any point during your turn): drag to orbit and scroll/pinch to
+zoom, same as any 3D viewer -- trackpad gestures work here too. On top of that, keyboard
+shortcuts do the same things: `,`/`.` orbit, `;`/`'` tilt, `-`/`=` zoom, `/` resets to
+the current hole's default framing. Deliberately not plain letter keys for the
+keyboard shortcuts -- PyBullet's GUI has its own hardcoded, undocumented debug shortcuts
+on letters like `w` (wireframe overlay), `a` (collision boxes), and `j`/`k`/`l`
+(joint/link frames) that fire at the renderer level no matter what this game does with
+`p.getKeyboardEvents()`, so any letter choice risks silently colliding with one. The
+view re-centers on each new hole automatically but keeps whatever angle you last set
+(mouse-driven or keyboard-driven), so it stops fighting you hole to hole.
 
 The robot doesn't move during either input step -- once you confirm power, it relocates
 its own base to a stance behind the ball (facing your chosen direction) and plays a
@@ -55,13 +60,14 @@ scripted putter-swing animation: backswing, a brief pause, then the strike and
 follow-through. The ball's launch speed is set directly from your chosen power at the
 moment of impact in that animation, rather than depending on the animated arm happening
 to graze the ball just right -- so the outcome is decided by your aim and power,
-reliably, every time.
+reliably, every time. A ball sinks the instant it crosses the cup at a reasonable speed
+(not just once it comes to a full stop) -- see `ball.is_sunk`.
 
 Each hole is its own separate course -- only one exists in the world at a time; the
 previous hole's green, walls, and flag are torn down before the next one is built. Up to
 5 putts per hole (it gives up and moves on if you don't sink it), 6 holes of increasing
-distance and difficulty (each with its own bank-shot obstacle), and a live strokes/timer
-HUD.
+distance, difficulty, and par (each with its own bank-shot obstacle), and a live
+strokes/par/timer HUD.
 
 Best total strokes/time and best-per-hole are saved to `scores.json` (gitignored --
 it's local play data, not part of the project) after each completed round, and shown

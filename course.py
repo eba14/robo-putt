@@ -31,25 +31,29 @@ DEFAULT_LANE_HALF_WIDTH = 0.5   # meters -- most holes use this; a few override 
 # them -- the per-obstacle clamp alone can't guarantee that, since it only
 # checks each wall against the lane boundary, not against each other. See
 # test_golf.py's TestObstacleGaps.test_funnel_gate_leaves_a_wide_gap.
+# par: the number of strokes a solid, on-line round should take -- roughly
+# 2 for a short/open hole, 3 for one obstacle to route around, 4 for a
+# hole that demands a real bank shot or a tight gate. Used only for the
+# HUD/summary's strokes-vs-par readout, not for scoring or pass/fail.
 HOLES = [
     {"name": "The Long Green", "distance": 2.2, "angleDeg": 0, "radius": 0.09, "difficulty": "easy",
-     "laneHalfWidth": 0.6},
+     "laneHalfWidth": 0.6, "par": 2},
     {"name": "Bank Shot", "distance": 2.6, "angleDeg": 25, "radius": 0.08, "difficulty": "easy",
-     "laneHalfWidth": 0.5,
+     "laneHalfWidth": 0.5, "par": 2,
      "obstacles": [{"at": 0.5, "lateralOffset": 0.2, "length": 0.28}]},
     {"name": "The Chicane", "distance": 3.2, "angleDeg": -20, "radius": 0.07, "difficulty": "medium",
-     "laneHalfWidth": 0.4,
+     "laneHalfWidth": 0.4, "par": 3,
      "obstacles": [{"at": 0.35, "lateralOffset": 0.18, "length": 0.22},
                    {"at": 0.65, "lateralOffset": -0.18, "length": 0.22}]},
     {"name": "Island Green", "distance": 3.6, "angleDeg": 18, "radius": 0.075, "difficulty": "medium",
-     "laneHalfWidth": 0.65,
+     "laneHalfWidth": 0.65, "par": 3,
      "obstacles": [{"shape": "island", "at": 0.55, "radius": 0.18}]},
     {"name": "The Funnel", "distance": 4.3, "angleDeg": -14, "radius": 0.065, "difficulty": "hard",
-     "laneHalfWidth": 0.5,
+     "laneHalfWidth": 0.5, "par": 4,
      "obstacles": [{"at": 0.82, "lateralOffset": 0.30, "length": 0.15},
                    {"at": 0.82, "lateralOffset": -0.30, "length": 0.15}]},
     {"name": "The Gauntlet", "distance": 5.2, "angleDeg": 10, "radius": 0.06, "difficulty": "hard",
-     "laneHalfWidth": 0.38,
+     "laneHalfWidth": 0.38, "par": 4,
      "obstacles": [{"at": 0.25, "lateralOffset": 0.16, "length": 0.2},
                    {"at": 0.5, "lateralOffset": -0.16, "length": 0.2},
                    {"at": 0.75, "lateralOffset": 0.16, "length": 0.2}]},

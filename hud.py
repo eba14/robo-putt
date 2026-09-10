@@ -9,12 +9,13 @@ def new_hud_ids():
     return {"score": -1, "timer": -1, "hole": -1, "best": -1, "aim_line": -1, "status": -1}
 
 
-def update_hud(hudIds, anchorXY, strokes, elapsed, holeName, difficulty, bestStrokes, bestTime):
+def update_hud(hudIds, anchorXY, strokes, elapsed, holeName, difficulty, bestStrokes, bestTime, par=None):
     # Anchored near the current hole's own tee, not a fixed world point --
     # the camera reframes per hole, so a fixed HUD position would drift
     # out of view for every hole but the first.
     ax, ay = anchorXY
-    hudIds["score"] = p.addUserDebugText(f"Strokes: {strokes}", [ax, ay - 0.12, 0.34], [1, 1, 1],
+    strokeStr = f"Strokes: {strokes} (Par {par})" if par is not None else f"Strokes: {strokes}"
+    hudIds["score"] = p.addUserDebugText(strokeStr, [ax, ay - 0.12, 0.34], [1, 1, 1],
                                           replaceItemUniqueId=hudIds["score"])
     hudIds["timer"] = p.addUserDebugText(f"Time: {elapsed:.1f}s", [ax, ay - 0.12, 0.30], [1, 1, 1],
                                           replaceItemUniqueId=hudIds["timer"])

@@ -27,7 +27,7 @@ try:
     import robot_motion
     import hud as hud_module
     from arm_controller import build_controllers
-    from camera import CameraController
+    from camera import CameraController, DEFAULT_YAW, DEFAULT_PITCH, DISTANCE_MIN, DISTANCE_MAX, PITCH_MIN
     PYBULLET_AVAILABLE = True
 except ImportError:
     PYBULLET_AVAILABLE = False
@@ -47,8 +47,21 @@ class TestCourseLayout(unittest.TestCase):
 
     def test_required_keys_present(self):
         for hole in HOLES:
-            for key in ("name", "distance", "angleDeg", "radius", "difficulty"):
+            for key in ("name", "distance", "angleDeg", "radius", "difficulty", "par"):
                 self.assertIn(key, hole, msg=f"{hole.get('name')} missing '{key}'")
+
+    def test_par_is_a_small_positive_integer(self):
+        for hole in HOLES:
+            self.assertIsInstance(hole["par"], int, msg=f"{hole['name']}'s par should be an int")
+            self.assertGreaterEqual(hole["par"], 1)
+            self.assertLessEqual(hole["par"], 6, msg=f"{hole['name']}'s par looks unreasonably high")
+
+    def test_par_roughly_increases_with_difficulty(self):
+        easyPar = [h["par"] for h in HOLES if h["difficulty"] == "easy"]
+        hardPar = [h["par"] for h in HOLES if h["difficulty"] == "hard"]
+        self.assertTrue(easyPar and hardPar)
+        self.assertLessEqual(max(easyPar), min(hardPar),
+                              msg="hard holes shouldn't have a lower par than easy holes")
 
     def test_holes_are_far_enough_apart_from_tee(self):
         # This is the concrete, testable form of "holes need to be
@@ -162,9 +175,21 @@ class TestSinkDetection(unittest.TestCase):
     def test_outside_radius_is_not_sunk(self):
         self.assertFalse(ball_module.is_sunk((0.2, 0.0), (0.0, 0.0), holeRadius=0.05, speed=0.1))
 
-    def test_inside_radius_but_too_fast_is_not_sunk(self):
-        # a ball screaming through the cup's footprint shouldn't count as sunk
-        self.assertFalse(ball_module.is_sunk((0.01, 0.0), (0.0, 0.0), holeRadius=0.05, speed=5.0))
+    def test_inside_radius_but_screaming_through_is_not_sunk(self):
+        # a ball still moving at (near) full launch speed shouldn't count as
+        # a lucky make just for crossing the cup's footprint
+        self.assertFalse(ball_module.is_sunk((0.01, 0.0), (0.0, 0.0), holeRadius=0.05,
+                                              speed=ball_module.MAX_PUTT_SPEED * 0.9))
+
+    def test_moderate_speed_crossing_the_hole_sinks_immediately(self):
+        # Regression coverage for "if a ball goes a bit over the hole with
+        # less power, shouldn't it sink the moment it crosses?" -- a
+        # moderate-speed crossing (well below max launch speed, but far
+        # from a dead stop) should count as sunk right away, not only once
+        # the ball fully stops. The old 0.4 m/s threshold was strict enough
+        # that a ball merely rolling *through* the cup at a normal pace
+        # (not creeping) often didn't qualify.
+        self.assertTrue(ball_module.is_sunk((0.01, 0.0), (0.0, 0.0), holeRadius=0.05, speed=0.8))
 
 
 @unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
@@ -388,6 +413,192 @@ class TestPuttPhysics(unittest.TestCase):
                                 "should scale with impact force, not stay flat")
         self.assertGreater(hard / 6.35, 0.15,
                             msg=f"hard-hit rebound ratio only {hard/6.35:.3f} -- still feels dead against a wall")
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestCamera(unittest.TestCase):
+    """CameraController logic, independent of any real GUI/mouse input --
+    exercised headless (p.DIRECT)."""
+
+    def setUp(self):
+        p.connect(p.DIRECT)
+        self.dt = 1.0 / 240.0
+
+    def tearDown(self):
+        p.disconnect()
+
+    def test_orbit_keys_change_yaw(self):
+        cam = CameraController()
+        for _ in range(240):
+            cam.handle_keys({ord('.'): p.KEY_IS_DOWN}, self.dt)
+        self.assertGreater(cam.yaw, DEFAULT_YAW)
+
+    def test_tilt_keys_change_and_clamp_pitch(self):
+        cam = CameraController()
+        for _ in range(240):
+            cam.handle_keys({ord(';'): p.KEY_IS_DOWN}, self.dt)
+        self.assertLess(cam.pitch, DEFAULT_PITCH)
+        for _ in range(3000):
+            cam.handle_keys({ord(';'): p.KEY_IS_DOWN}, self.dt)
+        self.assertGreaterEqual(cam.pitch, PITCH_MIN - 1e-6)
+
+    def test_zoom_keys_change_distance(self):
+        cam = CameraController()
+        for _ in range(240):
+            cam.handle_keys({ord('='): p.KEY_IS_DOWN}, self.dt)
+        self.assertGreater(cam.distance, 1.0)
+
+    def test_distance_is_clamped_even_without_a_zoom_key_held(self):
+        # Regression coverage: the clamp used to live only inside the
+        # zoom-key branches, so a distance value arriving from anywhere
+        # else (e.g. a mouse/trackpad scroll synced in via
+        # _sync_from_mouse) could sit out of range indefinitely between
+        # key presses.
+        cam = CameraController()
+        cam.distance = 999.0
+        cam.handle_keys({}, self.dt)
+        self.assertLessEqual(cam.distance, DISTANCE_MAX)
+        cam.distance = -5.0
+        cam.handle_keys({}, self.dt)
+        self.assertGreaterEqual(cam.distance, DISTANCE_MIN)
+
+    def test_reset_restores_hole_default_but_recenter_preserves_orbit(self):
+        cam = CameraController()
+        for _ in range(240):
+            cam.handle_keys({ord('.'): p.KEY_IS_DOWN}, self.dt)
+        cam.recenter((0.5, 0.2), laneLength=0.8)
+        self.assertEqual(cam.target[0], 0.5)
+        self.assertNotAlmostEqual(cam.yaw, DEFAULT_YAW, delta=1.0)  # orbit preserved across recenter
+        cam.handle_keys({ord('/'): p.KEY_WAS_TRIGGERED}, self.dt)
+        self.assertEqual(cam.yaw, DEFAULT_YAW)
+        self.assertEqual(cam.pitch, DEFAULT_PITCH)
+        self.assertEqual(cam.target[0], 0.5)  # reset keeps THIS hole's target, not some global default
+
+    def test_follow_only_touches_target_xy(self):
+        cam = CameraController()
+        beforeYaw, beforePitch, beforeDist = cam.yaw, cam.pitch, cam.distance
+        cam.follow((1.1, -0.3, 0.02))
+        self.assertEqual(cam.target[0], 1.1)
+        self.assertEqual(cam.target[1], -0.3)
+        self.assertEqual((cam.yaw, cam.pitch, cam.distance), (beforeYaw, beforePitch, beforeDist))
+
+    def test_sync_from_mouse_is_a_no_op_outside_gui_mode(self):
+        # In DIRECT mode (headless -- what every other test in this suite
+        # runs under) there's no real viewer for getDebugVisualizerCamera
+        # to reflect, and it measurably returns yaw=pitch=distance=0
+        # always, confirmed directly against the installed pybullet
+        # rather than assumed. _sync_from_mouse must not blindly adopt
+        # that, or it would zero out the camera every single headless
+        # step regardless of what keys were pressed, silently breaking
+        # every other test in this class.
+        cam = CameraController(yaw=12.0, pitch=-30.0, distance=2.5)
+        cam._sync_from_mouse()
+        self.assertEqual((cam.yaw, cam.pitch, cam.distance), (12.0, -30.0, 2.5))
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestArmContinuity(unittest.TestCase):
+    """Regression coverage for 'the other side of the arm stretching':
+    IK solves seeded from wherever the arm actually is should land close
+    to that configuration, not jump to a different elbow branch just
+    because they're biased toward a static, possibly-distant rest pose."""
+
+    def setUp(self):
+        gg.time.sleep = lambda *_a, **_k: None
+        p.connect(p.DIRECT)
+        p.setAdditionalSearchPath(pybullet_data.getDataPath())
+        p.setGravity(0, 0, -9.8)
+        p.setTimeStep(1.0 / 240.0)
+        p.loadURDF("plane.urdf")
+        self.armId = p.loadURDF("kuka_iiwa/model.urdf", basePosition=[0, 0, robot_motion.BASE_HEIGHT],
+                                 useFixedBase=True)
+        self.numJoints = p.getNumJoints(self.armId)
+        for i in range(self.numJoints):
+            p.setJointMotorControl2(self.armId, i, p.VELOCITY_CONTROL, force=0)
+        self.controllers = build_controllers()
+        self.dt = 1.0 / 240.0
+        self.restPose, lo, hi, ranges = robot_motion.compute_rest_pose(
+            self.armId, self.numJoints, target=[robot_motion.STANCE_DISTANCE * 0.6, 0, 0.30])
+        self.ikBias = (self.restPose, lo, hi, ranges)
+        self.camera = CameraController()
+
+    def tearDown(self):
+        p.disconnect()
+
+    def test_solve_ik_with_seed_pose_stays_near_the_seed_for_a_small_move(self):
+        farAngles = ([0.4, 0.6, -0.3, -1.2, 0.2, 1.0, 0.5] * 2)[:self.numJoints]
+        for j, angle in enumerate(farAngles):
+            p.resetJointState(self.armId, j, angle)
+        currentPos = p.getLinkState(self.armId, robot_motion.END_EFFECTOR_INDEX)[0]
+        nearbyTarget = [currentPos[0] + 0.02, currentPos[1] + 0.02, currentPos[2]]
+
+        seeded = robot_motion.solve_ik(self.armId, nearbyTarget, self.ikBias, seedPose=farAngles)
+        maxJump = max(abs(a - b) for a, b in zip(seeded, farAngles))
+        self.assertLess(maxJump, 0.3,
+                         msg=f"a 2cm move seeded from the arm's current pose shouldn't need a large "
+                             f"jump on any single joint "
+                             f"(jumps={[round(a - b, 3) for a, b in zip(seeded, farAngles)]})")
+
+    def test_move_to_chains_stay_continuous_across_two_nearby_legs(self):
+        # The end-to-end version: two consecutive move_to calls (as
+        # safe_move_to does for its transit-then-descend legs) to nearby
+        # points shouldn't produce a large jump in actual commanded joint
+        # angles between them.
+        robot_motion.move_to(self.armId, self.numJoints, self.controllers, self.dt,
+                              [0.35, 0.10, 0.15], 60, self.ikBias, self.camera)
+        midAngles = [p.getJointState(self.armId, j)[0] for j in range(self.numJoints)]
+
+        robot_motion.move_to(self.armId, self.numJoints, self.controllers, self.dt,
+                              [0.37, 0.11, 0.16], 60, self.ikBias, self.camera)
+        endAngles = [p.getJointState(self.armId, j)[0] for j in range(self.numJoints)]
+
+        maxJump = max(abs(a - b) for a, b in zip(midAngles, endAngles))
+        self.assertLess(maxJump, 0.5,
+                         msg=f"a ~2cm move shouldn't require >0.5 rad on any single joint "
+                             f"(jumps={[round(a - b, 3) for a, b in zip(midAngles, endAngles)]})")
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestIntroScreens(unittest.TestCase):
+    """wait_for_start / show_hole_intro -- the round's start screen and
+    per-hole title cards. Exercised headless: show_hole_intro must
+    auto-advance on its own (no real keyboard in DIRECT mode), and
+    wait_for_start must actually respond to a (simulated) Enter press
+    rather than blocking forever."""
+
+    def setUp(self):
+        gg.time.sleep = lambda *_a, **_k: None
+        p.connect(p.DIRECT)
+        self.dt = 1.0 / 240.0
+        self.camera = CameraController()
+
+    def tearDown(self):
+        p.disconnect()
+
+    def test_hole_intro_auto_advances_without_a_keypress(self):
+        # No real keyboard exists in DIRECT mode -- p.getKeyboardEvents()
+        # always returns {} there, so this only returns at all if the
+        # auto-advance timeout actually works, not just the early-exit
+        # branch.
+        hole = HOLES[0]
+        gg.show_hole_intro(hole, 0, len(HOLES), (1.0, 0.0), self.dt, self.camera)
+
+    def test_start_screen_exits_on_a_simulated_enter_press(self):
+        callCount = {"n": 0}
+        realGetKeyboardEvents = p.getKeyboardEvents
+
+        def fakeGetKeyboardEvents():
+            callCount["n"] += 1
+            if callCount["n"] > 5:
+                return {p.B3G_RETURN: p.KEY_WAS_TRIGGERED}
+            return {}
+
+        p.getKeyboardEvents = fakeGetKeyboardEvents
+        try:
+            gg.wait_for_start(self.dt, self.camera)
+        finally:
+            p.getKeyboardEvents = realGetKeyboardEvents
+        self.assertGreater(callCount["n"], 5)
 
 
 @unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")

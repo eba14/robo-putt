@@ -29,14 +29,24 @@ from camera import CameraController
 
 BACKSWING_DISTANCE = 0.10       # meters behind the ball the arm draws back to
 FOLLOW_THROUGH_DISTANCE = 0.10  # meters past the ball the arm continues through to
-BACKSWING_PAUSE_STEPS = 20      # brief hold at the top of the backswing -- a "wind-up" beat
-SWING_APPROACH_STEPS = 55       # backswing pose -> impact, joint-space interpolated
-SWING_FOLLOW_STEPS = 45         # impact -> follow-through pose, joint-space interpolated
+# Slower than earlier passes (was 20/55/45, ~0.5s total) on purpose: this is
+# joint-space interpolation between IK-solved-once keyframes either way (see
+# interpolate_joints), so slowing it down is a pure pacing change with no
+# controller-tracking risk the way *cutting* steps would have -- it only
+# makes the PID's job easier, not harder. ~0.875s total reads as a deliberate,
+# careful putting stroke instead of a rushed flick.
+BACKSWING_PAUSE_STEPS = 35      # brief hold at the top of the backswing -- a "wind-up" beat
+SWING_APPROACH_STEPS = 100      # backswing pose -> impact, joint-space interpolated
+SWING_FOLLOW_STEPS = 75         # impact -> follow-through pose, joint-space interpolated
 
 SETTLE_STEPS = 900   # max steps (3.75s) to wait for the ball to reach the hole or stop --
                       # needs headroom for a full-power shot on the longest hole (~1.8s to
                       # stop in open ground, more if it banks off a wall or two first)
-STOP_SPEED = 0.01    # m/s -- below this the ball is considered stopped
+STOP_SPEED = 0.03    # m/s -- below this the ball is considered stopped. Raised from an
+                      # original 0.01: linearDamping decays speed exponentially, so the
+                      # last stretch down to a strict 0.01 was a long, barely-visible
+                      # creep that mostly just made a clear miss feel like a slow wait --
+                      # 0.03 is still imperceptible motion but reaches it noticeably sooner.
 MAX_STROKES = 5      # putts allowed per hole before conceding and moving on
 
 
@@ -69,8 +79,8 @@ def aim_phase(ballXY, holeXY, dt, hudIds, camera):
         aimEnd = [ballXY[0] + 0.3 * math.cos(angle), ballXY[1] + 0.3 * math.sin(angle), STRIKE_HEIGHT]
         aimLineId = p.addUserDebugLine([ballXY[0], ballXY[1], STRIKE_HEIGHT], aimEnd, [1, 1, 0], lineWidth=3,
                                         replaceItemUniqueId=aimLineId)
-        statusId = p.addUserDebugText("AIM: Left/Right, Enter  |  Camera: Home/End orbit, Ins/Del tilt, "
-                                       "PgUp/PgDn zoom, Backspace reset",
+        statusId = p.addUserDebugText("AIM: Left/Right, Enter  |  Camera: ,/. orbit, ;/' tilt, "
+                                       "-/= zoom, / reset",
                                        [ballXY[0], ballXY[1], STRIKE_HEIGHT + 0.08],
                                        [1, 1, 1], replaceItemUniqueId=statusId)
         hudIds["aim_line"], hudIds["status"] = aimLineId, statusId
@@ -115,6 +125,70 @@ def power_phase(ballXY, angle, dt, hudIds, camera):
             return power
 
 
+# --- Intro / start screens -------------------------------------------
+
+HOLE_INTRO_SECONDS = 1.8   # how long a hole's title card lingers before play auto-starts
+
+
+def wait_for_start(dt, camera):
+    """The round's "start button": a title screen that blocks on Enter/
+    Space before anything (including the round timer) begins, so the
+    player has a moment to get oriented -- try the camera, read the
+    controls -- without that time counting against them.
+
+    Explicitly frames the camera here rather than trusting whatever the
+    CameraController constructor's distance happened to default to: text
+    placed in world space is only actually on-screen if it's inside
+    whatever frustum the camera's current distance/target produce, and a
+    tight default zoom (built for framing the arm alone) cut this text
+    off-frame entirely -- confirmed by an actual screenshot of the
+    running game, not assumed. Widening the distance and keeping the text
+    close to the target (not offset out at the tee's own position, which
+    can sit outside a tighter frame) is what actually guarantees it's
+    visible regardless of that default."""
+    # Offset well clear of the arm itself (which sits right at the origin)
+    # rather than centered on it -- the title card used to overlap the
+    # arm's own links. Each line is its own addUserDebugText call with a
+    # tight, deliberate z-step between them: a single call with an
+    # embedded "\n" spaces multi-line debug text much farther apart than
+    # it looks like it should at this textSize, pushing later lines
+    # uncomfortably close to (or past) the edge of frame.
+    textX, textY = 0.85, 0.0
+    camera.target = [textX, textY, 0.2]
+    camera.distance = 2.8
+    camera.apply()
+    ids = [
+        p.addUserDebugText("ROBO-PUTT", [textX, textY, 0.46], textColorRGB=[1, 1, 1], textSize=1.8),
+        p.addUserDebugText("Press ENTER to start", [textX, textY, 0.33], textColorRGB=[1, 1, 0.4], textSize=1.3),
+        p.addUserDebugText("Aim: Left/Right, Enter   Power: Up/Down, Enter",
+                            [textX, textY, 0.20], textColorRGB=[0.85, 0.85, 0.85], textSize=1.0),
+        p.addUserDebugText("Camera: drag/scroll, or ,/. ;/' -/= /",
+                            [textX, textY, 0.09], textColorRGB=[0.85, 0.85, 0.85], textSize=1.0),
+    ]
+    while True:
+        keys = camera.poll_and_apply(dt)
+        if (keys.get(p.B3G_SPACE, 0) | keys.get(p.B3G_RETURN, 0)) & p.KEY_WAS_TRIGGERED:
+            break
+    for itemId in ids:
+        p.removeUserDebugItem(itemId)
+
+
+def show_hole_intro(hole, holeIndex, totalHoles, holeXY, dt, camera):
+    """A brief title card naming the upcoming hole (number, name, par)
+    before play begins on it -- auto-advances after HOLE_INTRO_SECONDS,
+    or immediately on Enter/Space for a player who doesn't need it."""
+    title = f"HOLE {holeIndex + 1} of {totalHoles}: {hole['name']}"
+    subtitle = f"Par {hole.get('par', '?')}  --  {hole['difficulty']}"
+    titleId = p.addUserDebugText(title, [holeXY[0], holeXY[1], 0.45], textColorRGB=[1, 1, 0.35], textSize=1.6)
+    subtitleId = p.addUserDebugText(subtitle, [holeXY[0], holeXY[1], 0.38], textColorRGB=[1, 1, 1], textSize=1.2)
+    for _ in range(int(HOLE_INTRO_SECONDS / dt)):
+        keys = camera.poll_and_apply(dt)
+        if (keys.get(p.B3G_SPACE, 0) | keys.get(p.B3G_RETURN, 0)) & p.KEY_WAS_TRIGGERED:
+            break
+    p.removeUserDebugItem(titleId)
+    p.removeUserDebugItem(subtitleId)
+
+
 # --- Gameplay -------------------------------------------------------
 
 def run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle, power, ikBias, camera):
@@ -152,8 +226,14 @@ def run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle,
     # makes the putter face stay consistently oriented through the whole
     # stroke, like a real putt, instead of "smooth position, glitchy hand".
     handOrientation = p.getLinkState(armId, END_EFFECTOR_INDEX, computeForwardKinematics=True)[1]
-    impactAngles = solve_ik(armId, impactPoint, ikBias, targetOrientation=handOrientation)
-    followAngles = solve_ik(armId, followPoint, ikBias, targetOrientation=handOrientation)
+    # Chain each solve's null-space seed from the previous keyframe (not
+    # ikBias's static rest pose) -- keeps the elbow configuration
+    # continuous through the whole swing instead of letting each
+    # independently-biased solve jump to a different self-motion branch,
+    # which is what made the arm's far side look like it was "stretching"
+    # between keyframes. See robot_motion.solve_ik's docstring.
+    impactAngles = solve_ik(armId, impactPoint, ikBias, targetOrientation=handOrientation, seedPose=backAngles)
+    followAngles = solve_ik(armId, followPoint, ikBias, targetOrientation=handOrientation, seedPose=impactAngles)
 
     for _ in range(BACKSWING_PAUSE_STEPS):
         apply_control_step(armId, numJoints, backAngles, controllers, dt)
@@ -211,19 +291,15 @@ def attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPos
         bestStrokes = bestForHole["best_strokes"] if bestForHole else None
         bestTime = bestForHole["best_time"] if bestForHole else 0.0
         elapsed = time.time() - startTime
-        update_hud(hudIds, teeXY, strokes, elapsed, hole["name"], hole["difficulty"], bestStrokes, bestTime)
+        update_hud(hudIds, teeXY, strokes, elapsed, hole["name"], hole["difficulty"], bestStrokes, bestTime,
+                   par=hole.get("par"))
 
         run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle, power, ikBias, camera)
 
         startedMoving = False
         for step in range(SETTLE_STEPS):
-            keys = p.getKeyboardEvents()
-            camera.handle_keys(keys, dt)
             pos, _ = p.getBasePositionAndOrientation(ballId)
-            camera.follow(pos)
-            camera.apply()
-            p.stepSimulation()
-            time.sleep(dt)
+            camera.poll_and_apply(dt, followPosition=pos)
 
             speed = ball_speed(ballId)
             if speed > STOP_SPEED:
@@ -251,7 +327,15 @@ def run_golf_round():
         includeTable=False,
         backgroundColor=(0.43, 0.63, 0.81),   # sunny but not blown-out
         groundColor=(0.32, 0.38, 0.23),       # only visible past the ground backdrop's edge -- blends with it
-        extraConnectOptions=" --opengl2",     # more stable GUI backend on some Intel-integrated-graphics setups
+        # NOT --opengl2: confirmed directly (a side-by-side screenshot test,
+        # not assumed) that PyBullet's "limited OpenGL2 fallback" renderer
+        # silently drops every single addUserDebugText call -- it was
+        # added for GUI stability on some Intel-integrated-graphics setups,
+        # but the cost was every HUD/status/instruction/hole-name text in
+        # the entire game rendering invisibly the whole time, which is a
+        # far worse problem than the rare disconnect it was guarding
+        # against. The try/except around the round loop below still
+        # catches that disconnect if it happens on the real renderer.
     )
     numJoints = p.getNumJoints(armId)
     controllers = build_controllers()
@@ -274,8 +358,10 @@ def run_golf_round():
 
     print(f"Robo-Putt: {len(HOLES)} separate holes.")
     print("  Putt:   Aim with Left/Right, Enter to confirm; Power with Up/Down, Enter to putt.")
-    print("  Camera: Home/End orbit, Insert/Delete tilt, Page Up/Down zoom, "
-          "Backspace resets to this hole's default view.")
+    print("  Camera: drag to orbit, scroll/pinch to zoom (trackpad works too) -- or")
+    print("          ,/. orbit, ;/' tilt, -/= zoom, / resets to this hole's default view.")
+
+    wait_for_start(dt, camera)
     startTime = time.time()
     results = []
 
@@ -303,12 +389,15 @@ def run_golf_round():
                         pass
                     hudIds[key] = -1
 
+            show_hole_intro(hole, holeIndex, len(HOLES), holeXY, dt, camera)
+
             bestForHole = scoreData["holes"].get(hole["name"])
-            print(f"\n{hole['name']} ({hole['difficulty']}) -- go!")
+            print(f"\nHole {holeIndex + 1}/{len(HOLES)}: {hole['name']} ({hole['difficulty']}, "
+                  f"par {hole.get('par', '?')}) -- go!")
             sunk, strokes = attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPose, ikBias,
                                           hudIds, bestForHole, startTime, camera)
             elapsed = time.time() - startTime
-            results.append((hole["name"], sunk, strokes, elapsed))
+            results.append((hole["name"], sunk, strokes, elapsed, hole.get("par")))
             print(f"  {'SUNK' if sunk else 'gave up'} in {strokes} stroke(s) -- {elapsed:.1f}s elapsed")
 
             teardown_course(bodyIds, [textId])
@@ -323,21 +412,24 @@ def run_golf_round():
         return
 
     totalTime = time.time() - startTime
-    sunkCount = sum(1 for _, sunk, _, _ in results if sunk)
-    totalStrokes = sum(strokes for _, _, strokes, _ in results)
+    sunkCount = sum(1 for _, sunk, _, _, _ in results if sunk)
+    totalStrokes = sum(strokes for _, _, strokes, _, _ in results)
+    totalPar = sum(par for _, _, _, _, par in results if par is not None)
 
     print("\n=== Round complete ===")
-    for name, sunk, strokes, elapsed in results:
-        print(f"  {name}: {'sunk' if sunk else 'gave up'} in {strokes} stroke(s) (t={elapsed:.1f}s)")
-    print(f"Score: {sunkCount}/{len(HOLES)} sunk, {totalStrokes} total strokes, {totalTime:.1f}s")
+    for name, sunk, strokes, elapsed, par in results:
+        parStr = f", par {par} ({strokes - par:+d})" if par is not None else ""
+        print(f"  {name}: {'sunk' if sunk else 'gave up'} in {strokes} stroke(s){parStr} (t={elapsed:.1f}s)")
+    vsPar = f" ({totalStrokes - totalPar:+d} vs par {totalPar})" if totalPar else ""
+    print(f"Score: {sunkCount}/{len(HOLES)} sunk, {totalStrokes} total strokes{vsPar}, {totalTime:.1f}s")
 
-    perHole = {name: (strokes, elapsed) for name, _, strokes, elapsed in results}
+    perHole = {name: (strokes, elapsed) for name, _, strokes, elapsed, _ in results}
     previousBest = scoreData.get("best_total_strokes")
     scoreData = update_if_better(scoreData, totalStrokes, totalTime, perHole)
     save_scores(scoreData)
     newBest = previousBest is None or totalStrokes < previousBest
 
-    summary = f"Score: {sunkCount}/{len(HOLES)}   Strokes: {totalStrokes}   Time: {totalTime:.1f}s"
+    summary = f"Score: {sunkCount}/{len(HOLES)}   Strokes: {totalStrokes}{vsPar}   Time: {totalTime:.1f}s"
     if newBest:
         summary += "   New best!"
     try:
