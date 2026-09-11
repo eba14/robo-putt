@@ -23,9 +23,12 @@ from robot_motion import (
     STANCE_DISTANCE, END_EFFECTOR_INDEX,
 )
 from course_builder import hole_world_position, build_hole_course, teardown_course, spawn_ground_backdrop, spawn_scenery
-from hud import new_hud_ids, update_hud
-from ball import spawn_ball, ball_speed, distance_xy, is_sunk, animate_ball_sink, power_to_speed, STRIKE_HEIGHT
+from ball import (
+    spawn_ball, ball_speed, distance_xy, is_sunk, animate_ball_sink, power_to_speed, power_to_distance,
+    power_color, STRIKE_HEIGHT,
+)
 from camera import CameraController
+from hud_window import HudWindow
 
 BACKSWING_DISTANCE = 0.10       # meters behind the ball the arm draws back to
 FOLLOW_THROUGH_DISTANCE = 0.10  # meters past the ball the arm continues through to
@@ -52,14 +55,21 @@ MAX_STROKES = 5      # putts allowed per hole before conceding and moving on
 
 # --- Aiming (two explicit confirm-with-Enter phases) --------------------
 
-def aim_phase(ballXY, holeXY, dt, hudIds, camera):
+def aim_phase(ballXY, holeXY, dt, hudIds, camera, hudWindow):
     """Phase 1: adjust direction with Left/Right, Enter/Space to confirm.
     The robot doesn't move during this phase; the camera can (see
-    camera.poll_and_apply, the sole per-step keyboard poll)."""
+    camera.poll_and_apply, the sole per-step keyboard poll). The aim line
+    itself stays a 3D debug line -- it's a directional indicator tied to
+    the ball/hole geometry, genuinely at home in the 3D view -- but the
+    instructional text moves to hudWindow's separate 2D panel (see its
+    module docstring for why: a 3D-anchored status line kept drifting
+    into/behind the robot depending on camera angle no matter where it
+    was placed)."""
     baseAngle = math.atan2(holeXY[1] - ballXY[1], holeXY[0] - ballXY[0])
     angleOffset = 0.0
     aimLineId = hudIds["aim_line"]
-    statusId = hudIds["status"]
+    hudWindow.set_prompt("AIM -- Left/Right to adjust, Enter/Space to confirm")
+    hudWindow.refresh()
 
     while True:
         keys = camera.poll_and_apply(dt)
@@ -79,49 +89,74 @@ def aim_phase(ballXY, holeXY, dt, hudIds, camera):
         aimEnd = [ballXY[0] + 0.3 * math.cos(angle), ballXY[1] + 0.3 * math.sin(angle), STRIKE_HEIGHT]
         aimLineId = p.addUserDebugLine([ballXY[0], ballXY[1], STRIKE_HEIGHT], aimEnd, [1, 1, 0], lineWidth=3,
                                         replaceItemUniqueId=aimLineId)
-        statusId = p.addUserDebugText("AIM: Left/Right, Enter  |  Camera: ,/. orbit, ;/' tilt, "
-                                       "-/= zoom, / reset",
-                                       [ballXY[0], ballXY[1], STRIKE_HEIGHT + 0.08],
-                                       [1, 1, 1], replaceItemUniqueId=statusId)
-        hudIds["aim_line"], hudIds["status"] = aimLineId, statusId
+        hudIds["aim_line"] = aimLineId
 
         triggered = (keys.get(p.B3G_SPACE, 0) | keys.get(p.B3G_RETURN, 0)) & p.KEY_WAS_TRIGGERED
         if triggered:
             return angle
 
 
-def power_phase(ballXY, angle, dt, hudIds, camera):
-    """Phase 2: adjust a power bar with Up/Down, Enter/Space commits and
+def power_phase(ballXY, angle, dt, hudIds, camera, hudWindow):
+    """Phase 2: adjust power with Up/Down, Enter/Space commits and
     triggers the swing. Robot doesn't move here either -- the animation
-    starts only once this returns."""
-    power = 0.6
-    statusId = hudIds["status"]
+    starts only once this returns.
+
+    The power line's length and landing marker are the ball's actual
+    predicted roll distance (power_to_distance), not an arbitrary bar
+    scale -- so what the player sees lines up with where the ball will
+    really end up (in the open, ignoring obstacles/walls it might bank
+    off along the way); both stay 3D debug lines for the same reason the
+    aim line does. The power percentage and a real filled meter bar,
+    though, live in hudWindow's 2D panel now (see its module docstring).
+    Starts at a near-dead-stop tap (1%) rather than a default mid-power
+    guess -- Up is the only way to add power, so nothing ever launches
+    harder than the player deliberately dialed in."""
+    power = 0.01
+    markerId = hudIds.get("landing_marker", -1)
+    heldSteps = 0
 
     while True:
         keys = camera.poll_and_apply(dt)
 
-        # Coarse adjust with Up/Down; hold Left/Right at the same time for
-        # fine adjustment -- more range at both ends (down to a near-dead
-        # tap, or comfortably pinned at full send) and finer control in
-        # between than a single fixed step size gives.
-        fineHeld = (keys.get(p.B3G_LEFT_ARROW, 0) | keys.get(p.B3G_RIGHT_ARROW, 0)) & p.KEY_IS_DOWN
-        step = 0.002 if fineHeld else 0.012
-        if keys.get(p.B3G_UP_ARROW, 0) & p.KEY_IS_DOWN:
+        # A single key each for up/down, no modifier -- the step itself
+        # ramps up the longer the key stays held, so a quick tap nudges
+        # precisely and holding it down sweeps the range quickly, both
+        # from the same key instead of needing a second key held at once.
+        upHeld = keys.get(p.B3G_UP_ARROW, 0) & p.KEY_IS_DOWN
+        downHeld = keys.get(p.B3G_DOWN_ARROW, 0) & p.KEY_IS_DOWN
+        heldSteps = heldSteps + 1 if (upHeld or downHeld) else 0
+        step = min(0.012, 0.0015 + heldSteps * 0.00004)
+        if upHeld:
             power = min(1.0, power + step)
-        if keys.get(p.B3G_DOWN_ARROW, 0) & p.KEY_IS_DOWN:
-            power = max(0.03, power - step)
+        if downHeld:
+            power = max(0.01, power - step)
 
-        barLength = 0.05 + 0.25 * power
-        barEnd = [ballXY[0] + barLength * math.cos(angle), ballXY[1] + barLength * math.sin(angle), STRIKE_HEIGHT]
-        hudIds["aim_line"] = p.addUserDebugLine([ballXY[0], ballXY[1], STRIKE_HEIGHT], barEnd, [1, 0.5, 0],
+        predictedDistance = power_to_distance(power)
+        color = power_color(power)
+        barEnd = [ballXY[0] + predictedDistance * math.cos(angle),
+                  ballXY[1] + predictedDistance * math.sin(angle), STRIKE_HEIGHT]
+        hudIds["aim_line"] = p.addUserDebugLine([ballXY[0], ballXY[1], STRIKE_HEIGHT], barEnd, color,
                                                  lineWidth=5, replaceItemUniqueId=hudIds["aim_line"])
-        statusId = p.addUserDebugText(f"POWER: {int(power * 100)}% -- Up/Down, then Enter to putt",
-                                       [ballXY[0], ballXY[1], STRIKE_HEIGHT + 0.08], [1, 1, 1],
-                                       replaceItemUniqueId=statusId)
-        hudIds["status"] = statusId
+        # A small cross at the predicted landing point -- a plain line has
+        # no clear "end", so this is what actually reads as "the ball
+        # stops about here" rather than just a longer or shorter line.
+        crossSize = 0.02
+        perp = (-math.sin(angle), math.cos(angle))
+        markerId = p.addUserDebugLine(
+            [barEnd[0] - perp[0] * crossSize, barEnd[1] - perp[1] * crossSize, STRIKE_HEIGHT],
+            [barEnd[0] + perp[0] * crossSize, barEnd[1] + perp[1] * crossSize, STRIKE_HEIGHT],
+            color, lineWidth=4, replaceItemUniqueId=markerId,
+        )
+        hudIds["landing_marker"] = markerId
+        hudWindow.set_prompt("POWER -- Up/Down to adjust, Enter/Space to putt")
+        hudWindow.set_power(power, predictedDistance)
+        hudWindow.refresh()
 
         triggered = (keys.get(p.B3G_SPACE, 0) | keys.get(p.B3G_RETURN, 0)) & p.KEY_WAS_TRIGGERED
         if triggered:
+            p.removeUserDebugItem(markerId)
+            hudIds["landing_marker"] = -1
+            hudWindow.clear_power()
             return power
 
 
@@ -130,63 +165,45 @@ def power_phase(ballXY, angle, dt, hudIds, camera):
 HOLE_INTRO_SECONDS = 1.8   # how long a hole's title card lingers before play auto-starts
 
 
-def wait_for_start(dt, camera):
+def wait_for_start(dt, camera, hudWindow):
     """The round's "start button": a title screen that blocks on Enter/
     Space before anything (including the round timer) begins, so the
     player has a moment to get oriented -- try the camera, read the
     controls -- without that time counting against them.
 
-    Explicitly frames the camera here rather than trusting whatever the
-    CameraController constructor's distance happened to default to: text
-    placed in world space is only actually on-screen if it's inside
-    whatever frustum the camera's current distance/target produce, and a
-    tight default zoom (built for framing the arm alone) cut this text
-    off-frame entirely -- confirmed by an actual screenshot of the
-    running game, not assumed. Widening the distance and keeping the text
-    close to the target (not offset out at the tee's own position, which
-    can sit outside a tighter frame) is what actually guarantees it's
-    visible regardless of that default."""
-    # Offset well clear of the arm itself (which sits right at the origin)
-    # rather than centered on it -- the title card used to overlap the
-    # arm's own links. Each line is its own addUserDebugText call with a
-    # tight, deliberate z-step between them: a single call with an
-    # embedded "\n" spaces multi-line debug text much farther apart than
-    # it looks like it should at this textSize, pushing later lines
-    # uncomfortably close to (or past) the edge of frame.
-    textX, textY = 0.85, 0.0
-    camera.target = [textX, textY, 0.2]
-    camera.distance = 2.8
-    camera.apply()
-    ids = [
-        p.addUserDebugText("ROBO-PUTT", [textX, textY, 0.46], textColorRGB=[1, 1, 1], textSize=1.8),
-        p.addUserDebugText("Press ENTER to start", [textX, textY, 0.33], textColorRGB=[1, 1, 0.4], textSize=1.3),
-        p.addUserDebugText("Aim: Left/Right, Enter   Power: Up/Down, Enter",
-                            [textX, textY, 0.20], textColorRGB=[0.85, 0.85, 0.85], textSize=1.0),
-        p.addUserDebugText("Camera: drag/scroll, or ,/. ;/' -/= /",
-                            [textX, textY, 0.09], textColorRGB=[0.85, 0.85, 0.85], textSize=1.0),
-    ]
+    Drawn entirely in hudWindow's 2D panel now, not as 3D debug text --
+    no more hunting for a camera framing/world-position combination that
+    happens to keep the title on-screen and clear of the arm; a fixed
+    screen position has no such problem to begin with."""
+    hudWindow.show_title([
+        ("ROBO-PUTT", "title", (255, 255, 255)),
+        ("Press ENTER to start", "header", (255, 255, 100)),
+        ("Aim: Left/Right, Enter   Power: Up/Down, Enter", "body", (215, 215, 215)),
+        ("Camera: Alt+drag to orbit, scroll to zoom (or -/= keys)", "body", (215, 215, 215)),
+    ])
+    hudWindow.refresh()
     while True:
         keys = camera.poll_and_apply(dt)
         if (keys.get(p.B3G_SPACE, 0) | keys.get(p.B3G_RETURN, 0)) & p.KEY_WAS_TRIGGERED:
             break
-    for itemId in ids:
-        p.removeUserDebugItem(itemId)
+    hudWindow.show_title(None)
 
 
-def show_hole_intro(hole, holeIndex, totalHoles, holeXY, dt, camera):
+def show_hole_intro(hole, holeIndex, totalHoles, dt, camera, hudWindow):
     """A brief title card naming the upcoming hole (number, name, par)
     before play begins on it -- auto-advances after HOLE_INTRO_SECONDS,
     or immediately on Enter/Space for a player who doesn't need it."""
-    title = f"HOLE {holeIndex + 1} of {totalHoles}: {hole['name']}"
-    subtitle = f"Par {hole.get('par', '?')}  --  {hole['difficulty']}"
-    titleId = p.addUserDebugText(title, [holeXY[0], holeXY[1], 0.45], textColorRGB=[1, 1, 0.35], textSize=1.6)
-    subtitleId = p.addUserDebugText(subtitle, [holeXY[0], holeXY[1], 0.38], textColorRGB=[1, 1, 1], textSize=1.2)
+    hudWindow.show_title([
+        (f"HOLE {holeIndex + 1} of {totalHoles}", "header", (255, 255, 100)),
+        (hole["name"], "title", (255, 255, 255)),
+        (f"Par {hole.get('par', '?')}  --  {hole['difficulty']}", "body", (215, 215, 215)),
+    ])
+    hudWindow.refresh()
     for _ in range(int(HOLE_INTRO_SECONDS / dt)):
         keys = camera.poll_and_apply(dt)
         if (keys.get(p.B3G_SPACE, 0) | keys.get(p.B3G_RETURN, 0)) & p.KEY_WAS_TRIGGERED:
             break
-    p.removeUserDebugItem(titleId)
-    p.removeUserDebugItem(subtitleId)
+    hudWindow.show_title(None)
 
 
 # --- Gameplay -------------------------------------------------------
@@ -250,7 +267,7 @@ def run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle,
 
 
 def attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPose, ikBias, hudIds,
-                  bestForHole, startTime, camera):
+                  bestForHole, startTime, camera, hudWindow):
     ballId = spawn_ball(teeXY)
     # The arm's swing animation deliberately sweeps right through the
     # ball's position (it's a waypoint in the swing path) for visual
@@ -284,22 +301,24 @@ def attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPos
         defaultDirection = (math.cos(defaultAngle), math.sin(defaultAngle))
         move_base_to_stance(armId, numJoints, controllers, restPose, ballXY, defaultDirection, dt, camera)
 
-        angle = aim_phase(ballXY, holeXY, dt, hudIds, camera)
-        power = power_phase(ballXY, angle, dt, hudIds, camera)
+        angle = aim_phase(ballXY, holeXY, dt, hudIds, camera, hudWindow)
+        power = power_phase(ballXY, angle, dt, hudIds, camera, hudWindow)
         strokes += 1
 
         bestStrokes = bestForHole["best_strokes"] if bestForHole else None
         bestTime = bestForHole["best_time"] if bestForHole else 0.0
         elapsed = time.time() - startTime
-        update_hud(hudIds, teeXY, strokes, elapsed, hole["name"], hole["difficulty"], bestStrokes, bestTime,
-                   par=hole.get("par"))
+        hudWindow.set_header(hole["name"], hole["difficulty"], hole.get("par"), strokes, elapsed,
+                              bestStrokes, bestTime)
+        hudWindow.clear_prompt()
+        hudWindow.refresh()
 
         run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle, power, ikBias, camera)
 
         startedMoving = False
         for step in range(SETTLE_STEPS):
+            camera.poll_and_apply(dt)
             pos, _ = p.getBasePositionAndOrientation(ballId)
-            camera.poll_and_apply(dt, followPosition=pos)
 
             speed = ball_speed(ballId)
             if speed > STOP_SPEED:
@@ -312,11 +331,13 @@ def attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPos
                 break
 
     if sunk:
-        p.addUserDebugText("SUNK!", [holeXY[0], holeXY[1], 0.2], textColorRGB=[0, 0.8, 0],
-                            textSize=1.6, lifeTime=2.5)
+        hudWindow.show_banner("SUNK!", (60, 220, 80))
     else:
-        p.addUserDebugText("Gave up", [holeXY[0], holeXY[1], 0.2], textColorRGB=[0.8, 0, 0],
-                            textSize=1.4, lifeTime=2.5)
+        hudWindow.show_banner("Gave up", (220, 70, 70))
+    hudWindow.refresh()
+    for _ in range(int(1.2 / dt)):
+        camera.poll_and_apply(dt)
+    hudWindow.clear_banner()
     p.removeBody(ballId)
 
     return sunk, strokes
@@ -327,6 +348,8 @@ def run_golf_round():
         includeTable=False,
         backgroundColor=(0.43, 0.63, 0.81),   # sunny but not blown-out
         groundColor=(0.32, 0.38, 0.23),       # only visible past the ground backdrop's edge -- blends with it
+        spawnPedestal=False,   # the arm's base relocates every shot -- a fixed floor pedestal
+                                # would get visually stranded at the origin the moment it walks off
         # NOT --opengl2: confirmed directly (a side-by-side screenshot test,
         # not assumed) that PyBullet's "limited OpenGL2 fallback" renderer
         # silently drops every single addUserDebugText call -- it was
@@ -342,26 +365,49 @@ def run_golf_round():
     dt = 1.0 / 240.0
 
     p.configureDebugVisualizer(p.COV_ENABLE_SHADOWS, 1)
+    # Plain click-drag always orbits the camera, even starting on top of
+    # the arm or ball -- without this, PyBullet's default "mouse picking"
+    # intercepts a drag that starts on a body and moves *it* instead of
+    # the camera, which is a very easy way to end up clicking on the arm
+    # (it's large and central in frame) and having the camera seem stuck.
+    p.configureDebugVisualizer(p.COV_ENABLE_MOUSE_PICKING, 0)
     spawn_ground_backdrop()
     spawn_scenery()
 
     camera = CameraController()
+    hudWindow = HudWindow()
+    camera.hud = hudWindow   # pumped every simulation step -- see camera.poll_and_apply
 
+    # Small forward lean (not a pure vertical target -- that sits right on
+    # a kinematic singularity, where IK's solution can become arbitrary/
+    # unstable), reaching well up rather than forward: this is the pose the
+    # arm holds whenever it isn't actively over the ball -- between shots,
+    # and the whole time it's walking to the next stance (move_base_to_stance
+    # holds restPose throughout that animation). The previous target
+    # (forward 0.6*STANCE_DISTANCE, up only 0.30) put the elbow out at a
+    # shallow diagonal reach, which is what read as the arm "pointing way
+    # outward" instead of a neutral standing posture.
     restPose, lowerLimits, upperLimits, jointRanges = compute_rest_pose(
-        armId, numJoints, target=[STANCE_DISTANCE * 0.6, 0, 0.30])
+        armId, numJoints, target=[STANCE_DISTANCE * 0.25, 0, 0.55])
     ikBias = (restPose, lowerLimits, upperLimits, jointRanges)
     return_to_rest(armId, numJoints, controllers, dt, restPose, camera)
     attach_putter(armId)
 
     scoreData = load_scores()
-    hudIds = new_hud_ids()
+    hudIds = {"aim_line": -1, "landing_marker": -1}   # 3D debug-line ids -- see aim_phase/power_phase.
+                                                        # Everything textual moved to hudWindow (2D panel).
 
     print(f"Robo-Putt: {len(HOLES)} separate holes.")
     print("  Putt:   Aim with Left/Right, Enter to confirm; Power with Up/Down, Enter to putt.")
-    print("  Camera: drag to orbit, scroll/pinch to zoom (trackpad works too) -- or")
-    print("          ,/. orbit, ;/' tilt, -/= zoom, / resets to this hole's default view.")
+    # Confirmed against PyBullet's own documented default (not assumed):
+    # plain click-drag does nothing in its GUI -- orbit/pan/zoom all
+    # require holding Alt or Ctrl while dragging. A plain drag looking
+    # like "nothing happened" is that, not a bug in this game.
+    print("  Camera: hold Alt (or Ctrl) + drag to orbit, scroll/pinch to zoom, or -/= keys to zoom.")
+    print("  A second small window shows strokes/timer/power -- keep keyboard focus on the")
+    print("  main 3D window, though; that's the one that reads your input.")
 
-    wait_for_start(dt, camera)
+    wait_for_start(dt, camera, hudWindow)
     startTime = time.time()
     results = []
 
@@ -370,18 +416,16 @@ def run_golf_round():
             teeXY = STAGE_TEE_XY
             holeXY = hole_world_position(hole, teeXY)
             bodyIds = build_hole_course(hole, holeIndex, teeXY, holeXY)
-            textId = p.addUserDebugText(f"{hole['name']} ({hole['difficulty']})", [holeXY[0], holeXY[1], 0.25],
-                                         textColorRGB=[1, 1, 1], textSize=1.2)
 
             midX, midY = (teeXY[0] + holeXY[0]) / 2, (teeXY[1] + holeXY[1]) / 2
             camera.recenter((midX, midY), distance_xy(teeXY, holeXY))
 
-            # Explicitly clear the aim-line/status text rather than trusting
-            # replaceItemUniqueId to visually update cleanly across a big
-            # jump to a completely different hole's location -- seen in
-            # practice to sometimes leave the old one lingering instead of
-            # moving. Forces a fresh item for this hole.
-            for key in ("aim_line", "status"):
+            # Explicitly clear the aim/power 3D debug lines rather than
+            # trusting replaceItemUniqueId to visually update cleanly
+            # across a big jump to a completely different hole's location
+            # -- seen in practice to sometimes leave the old one lingering
+            # instead of moving. Forces a fresh item for this hole.
+            for key in ("aim_line", "landing_marker"):
                 if hudIds[key] != -1:
                     try:
                         p.removeUserDebugItem(hudIds[key])
@@ -389,18 +433,18 @@ def run_golf_round():
                         pass
                     hudIds[key] = -1
 
-            show_hole_intro(hole, holeIndex, len(HOLES), holeXY, dt, camera)
+            show_hole_intro(hole, holeIndex, len(HOLES), dt, camera, hudWindow)
 
             bestForHole = scoreData["holes"].get(hole["name"])
             print(f"\nHole {holeIndex + 1}/{len(HOLES)}: {hole['name']} ({hole['difficulty']}, "
                   f"par {hole.get('par', '?')}) -- go!")
             sunk, strokes = attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPose, ikBias,
-                                          hudIds, bestForHole, startTime, camera)
+                                          hudIds, bestForHole, startTime, camera, hudWindow)
             elapsed = time.time() - startTime
             results.append((hole["name"], sunk, strokes, elapsed, hole.get("par")))
             print(f"  {'SUNK' if sunk else 'gave up'} in {strokes} stroke(s) -- {elapsed:.1f}s elapsed")
 
-            teardown_course(bodyIds, [textId])
+            teardown_course(bodyIds, [])
     except p.error as exc:
         # The GUI's shared-memory connection can drop out from under the
         # script (seen in practice on some Intel-integrated-graphics setups)
@@ -409,6 +453,7 @@ def run_golf_round():
         print(f"\nLost connection to the PyBullet window ({exc}). "
               "If this keeps happening, try closing other GPU-heavy apps, or "
               "re-run after a moment -- this is a GUI/driver hiccup, not a game-logic error.")
+        hudWindow.close()
         return
 
     totalTime = time.time() - startTime
@@ -432,19 +477,21 @@ def run_golf_round():
     summary = f"Score: {sunkCount}/{len(HOLES)}   Strokes: {totalStrokes}{vsPar}   Time: {totalTime:.1f}s"
     if newBest:
         summary += "   New best!"
-    try:
-        p.addUserDebugText(summary, [STAGE_TEE_XY[0] - 0.1, STAGE_TEE_XY[1], 0.4],
-                            textColorRGB=[1, 1, 1], textSize=1.6, lifeTime=0)
-    except p.error:
-        pass
+    hudWindow.show_title([
+        ("Round complete", "header", (255, 255, 100)),
+        (f"{sunkCount}/{len(HOLES)} sunk", "title", (255, 255, 255)),
+        (summary, "body", (215, 215, 215)),
+    ])
+    hudWindow.refresh()
     print(summary)
 
-    print("Round finished. Close the PyBullet window when you're done looking.")
+    print("Round finished. Close either window when you're done looking.")
     try:
         while p.isConnected():
-            time.sleep(1.0 / 60.0)
+            camera.poll_and_apply(1.0 / 60.0)
     except p.error:
         pass
+    hudWindow.close()
 
 
 if __name__ == "__main__":

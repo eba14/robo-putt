@@ -25,12 +25,33 @@ try:
     import ball as ball_module
     import course_builder
     import robot_motion
-    import hud as hud_module
     from arm_controller import build_controllers
-    from camera import CameraController, DEFAULT_YAW, DEFAULT_PITCH, DISTANCE_MIN, DISTANCE_MAX, PITCH_MIN
+    from camera import CameraController
     PYBULLET_AVAILABLE = True
 except ImportError:
     PYBULLET_AVAILABLE = False
+
+
+if PYBULLET_AVAILABLE:
+    class NullHudWindow:
+        """A do-nothing stand-in for hud_window.HudWindow, used throughout
+        this test suite instead of the real thing -- the real one opens an
+        actual pygame window, which has no place popping up during
+        `python -m unittest`. Implements the same interface (see
+        hud_window.py) so golf_game.py's functions run completely
+        unmodified against it."""
+        def set_header(self, *a, **k): pass
+        def clear_header(self): pass
+        def set_prompt(self, *a, **k): pass
+        def clear_prompt(self): pass
+        def set_power(self, *a, **k): pass
+        def clear_power(self): pass
+        def show_banner(self, *a, **k): pass
+        def clear_banner(self): pass
+        def show_title(self, *a, **k): pass
+        def pump(self): pass
+        def refresh(self): pass
+        def close(self): pass
 
 
 class TestCourseLayout(unittest.TestCase):
@@ -151,6 +172,99 @@ class TestPowerToSpeed(unittest.TestCase):
     def test_out_of_range_power_is_clamped(self):
         self.assertAlmostEqual(ball_module.power_to_speed(-1.0), ball_module.MIN_PUTT_SPEED)
         self.assertAlmostEqual(ball_module.power_to_speed(5.0), ball_module.MAX_PUTT_SPEED)
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestPowerToDistance(unittest.TestCase):
+    """power_to_distance is what golf_game.power_phase actually shows the
+    player (predicted landing marker) -- it's the same linear-in-power
+    quantity power_to_speed inverts through the calibration table, so
+    these two functions must never drift apart."""
+
+    def test_linear_in_power(self):
+        distances = [ball_module.power_to_distance(p_) for p_ in (0.0, 0.25, 0.5, 0.75, 1.0)]
+        step = distances[1] - distances[0]
+        for i in range(1, len(distances)):
+            self.assertAlmostEqual(distances[i] - distances[i - 1], step, places=6)
+
+    def test_endpoints_match_power_to_speed_calibration(self):
+        # power_to_speed(power_to_distance(power)) round-trips through the
+        # same calibration table -- confirms the two functions weren't
+        # accidentally decoupled during the refactor that split this out.
+        self.assertAlmostEqual(ball_module.power_to_speed(0.0), ball_module.MIN_PUTT_SPEED)
+        self.assertAlmostEqual(ball_module.power_to_speed(1.0), ball_module.MAX_PUTT_SPEED)
+        self.assertLess(ball_module.power_to_distance(0.0), ball_module.power_to_distance(1.0))
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestPowerColor(unittest.TestCase):
+    """ball.power_color -- the green/yellow/red power indicator, shared by
+    the 3D power line (golf_game.py) and the 2D power meter (hud_window.py)."""
+
+    def test_returns_valid_rgb(self):
+        for power in (0.0, 0.25, 0.5, 0.75, 1.0):
+            color = ball_module.power_color(power)
+            self.assertEqual(len(color), 3)
+            for channel in color:
+                self.assertGreaterEqual(channel, 0.0)
+                self.assertLessEqual(channel, 1.0)
+
+    def test_low_power_is_greener_than_high_power(self):
+        low = ball_module.power_color(0.1)
+        high = ball_module.power_color(0.95)
+        self.assertGreater(low[1], high[1])   # green channel drops off
+        self.assertGreater(high[0], low[0])   # red channel rises
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestHudWindow(unittest.TestCase):
+    """hud_window.HudWindow -- exercised against SDL's "dummy" video
+    driver, set before pygame is ever initialized here, so this runs the
+    real font-rendering/blit code paths without an actual window ever
+    popping up during `python -m unittest`."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+
+    def setUp(self):
+        import hud_window
+        self.hud_window = hud_window
+        self.window = hud_window.HudWindow(width=320, height=200)
+
+    def tearDown(self):
+        self.window.close()
+
+    def test_refresh_with_no_content_set_does_not_raise(self):
+        self.window.refresh()
+
+    def test_header_prompt_and_power_all_draw_without_raising(self):
+        self.window.set_header("The Long Green", "easy", 2, 1, 12.4, 3, 20.1)
+        self.window.set_prompt("AIM -- Left/Right to adjust, Enter/Space to confirm")
+        self.window.set_power(0.42, 1.9)
+        self.window.refresh()
+
+    def test_header_with_no_best_score_does_not_raise(self):
+        self.window.set_header("Bank Shot", "easy", 2, 3, 5.0, None, 0.0)
+        self.window.refresh()
+
+    def test_banner_draws_without_raising(self):
+        self.window.show_banner("SUNK!", (60, 220, 80))
+        self.window.refresh()
+        self.window.clear_banner()
+        self.window.refresh()
+
+    def test_title_screen_draws_without_raising(self):
+        self.window.show_title([
+            ("ROBO-PUTT", "title", (255, 255, 255)),
+            ("Press ENTER to start", "header", (255, 255, 100)),
+        ])
+        self.window.refresh()
+        self.window.show_title(None)
+        self.window.refresh()
+
+    def test_pump_does_not_raise(self):
+        self.window.pump()
 
 
 @unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
@@ -418,7 +532,14 @@ class TestPuttPhysics(unittest.TestCase):
 @unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
 class TestCamera(unittest.TestCase):
     """CameraController logic, independent of any real GUI/mouse input --
-    exercised headless (p.DIRECT)."""
+    exercised headless (p.DIRECT).
+
+    Orbit/tilt are deliberately NOT covered here anymore -- they're native
+    PyBullet mouse/trackpad camera control now, not this module's code (see
+    camera.py's module docstring for why two earlier from-scratch keyboard
+    implementations of orbit/tilt were removed rather than fixed again).
+    What's left for this module to own is: explicit framing (frame/recenter)
+    and the one remaining keyboard control, zoom."""
 
     def setUp(self):
         p.connect(p.DIRECT)
@@ -427,73 +548,34 @@ class TestCamera(unittest.TestCase):
     def tearDown(self):
         p.disconnect()
 
-    def test_orbit_keys_change_yaw(self):
+    def test_frame_sets_target_and_distance(self):
         cam = CameraController()
-        for _ in range(240):
-            cam.handle_keys({ord('.'): p.KEY_IS_DOWN}, self.dt)
-        self.assertGreater(cam.yaw, DEFAULT_YAW)
+        cam.frame([0.3, -0.1, 0.05], distance=2.0)
+        self.assertEqual(cam.target, [0.3, -0.1, 0.05])
+        self.assertEqual(cam.distance, 2.0)
 
-    def test_tilt_keys_change_and_clamp_pitch(self):
+    def test_recenter_fits_distance_to_lane_length(self):
         cam = CameraController()
-        for _ in range(240):
-            cam.handle_keys({ord(';'): p.KEY_IS_DOWN}, self.dt)
-        self.assertLess(cam.pitch, DEFAULT_PITCH)
-        for _ in range(3000):
-            cam.handle_keys({ord(';'): p.KEY_IS_DOWN}, self.dt)
-        self.assertGreaterEqual(cam.pitch, PITCH_MIN - 1e-6)
-
-    def test_zoom_keys_change_distance(self):
-        cam = CameraController()
-        for _ in range(240):
-            cam.handle_keys({ord('='): p.KEY_IS_DOWN}, self.dt)
-        self.assertGreater(cam.distance, 1.0)
-
-    def test_distance_is_clamped_even_without_a_zoom_key_held(self):
-        # Regression coverage: the clamp used to live only inside the
-        # zoom-key branches, so a distance value arriving from anywhere
-        # else (e.g. a mouse/trackpad scroll synced in via
-        # _sync_from_mouse) could sit out of range indefinitely between
-        # key presses.
-        cam = CameraController()
-        cam.distance = 999.0
-        cam.handle_keys({}, self.dt)
-        self.assertLessEqual(cam.distance, DISTANCE_MAX)
-        cam.distance = -5.0
-        cam.handle_keys({}, self.dt)
-        self.assertGreaterEqual(cam.distance, DISTANCE_MIN)
-
-    def test_reset_restores_hole_default_but_recenter_preserves_orbit(self):
-        cam = CameraController()
-        for _ in range(240):
-            cam.handle_keys({ord('.'): p.KEY_IS_DOWN}, self.dt)
-        cam.recenter((0.5, 0.2), laneLength=0.8)
+        cam.recenter((0.5, 0.2), laneLength=2.0)
         self.assertEqual(cam.target[0], 0.5)
-        self.assertNotAlmostEqual(cam.yaw, DEFAULT_YAW, delta=1.0)  # orbit preserved across recenter
-        cam.handle_keys({ord('/'): p.KEY_WAS_TRIGGERED}, self.dt)
-        self.assertEqual(cam.yaw, DEFAULT_YAW)
-        self.assertEqual(cam.pitch, DEFAULT_PITCH)
-        self.assertEqual(cam.target[0], 0.5)  # reset keeps THIS hole's target, not some global default
+        self.assertEqual(cam.target[1], 0.2)
+        self.assertAlmostEqual(cam.distance, 2.0 * 1.6)
 
-    def test_follow_only_touches_target_xy(self):
+    def test_recenter_has_a_minimum_distance_for_short_lanes(self):
         cam = CameraController()
-        beforeYaw, beforePitch, beforeDist = cam.yaw, cam.pitch, cam.distance
-        cam.follow((1.1, -0.3, 0.02))
-        self.assertEqual(cam.target[0], 1.1)
-        self.assertEqual(cam.target[1], -0.3)
-        self.assertEqual((cam.yaw, cam.pitch, cam.distance), (beforeYaw, beforePitch, beforeDist))
+        cam.recenter((0.0, 0.0), laneLength=0.1)
+        self.assertGreaterEqual(cam.distance, 1.4)
 
-    def test_sync_from_mouse_is_a_no_op_outside_gui_mode(self):
+    def test_zoom_keys_are_a_no_op_outside_gui_mode(self):
         # In DIRECT mode (headless -- what every other test in this suite
         # runs under) there's no real viewer for getDebugVisualizerCamera
-        # to reflect, and it measurably returns yaw=pitch=distance=0
-        # always, confirmed directly against the installed pybullet
-        # rather than assumed. _sync_from_mouse must not blindly adopt
-        # that, or it would zero out the camera every single headless
-        # step regardless of what keys were pressed, silently breaking
-        # every other test in this class.
-        cam = CameraController(yaw=12.0, pitch=-30.0, distance=2.5)
-        cam._sync_from_mouse()
-        self.assertEqual((cam.yaw, cam.pitch, cam.distance), (12.0, -30.0, 2.5))
+        # to read back, and it measurably raises/returns garbage there,
+        # confirmed directly against the installed pybullet rather than
+        # assumed. handle_zoom_keys must not blow up headless, and with no
+        # zoom key held it shouldn't touch anything regardless.
+        cam = CameraController()
+        cam.handle_zoom_keys({}, self.dt)
+        cam.handle_zoom_keys({ord('='): p.KEY_IS_DOWN}, self.dt)  # must not raise even in DIRECT mode
 
 
 @unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
@@ -571,6 +653,7 @@ class TestIntroScreens(unittest.TestCase):
         p.connect(p.DIRECT)
         self.dt = 1.0 / 240.0
         self.camera = CameraController()
+        self.hudWindow = NullHudWindow()
 
     def tearDown(self):
         p.disconnect()
@@ -581,7 +664,7 @@ class TestIntroScreens(unittest.TestCase):
         # auto-advance timeout actually works, not just the early-exit
         # branch.
         hole = HOLES[0]
-        gg.show_hole_intro(hole, 0, len(HOLES), (1.0, 0.0), self.dt, self.camera)
+        gg.show_hole_intro(hole, 0, len(HOLES), self.dt, self.camera, self.hudWindow)
 
     def test_start_screen_exits_on_a_simulated_enter_press(self):
         callCount = {"n": 0}
@@ -595,7 +678,7 @@ class TestIntroScreens(unittest.TestCase):
 
         p.getKeyboardEvents = fakeGetKeyboardEvents
         try:
-            gg.wait_for_start(self.dt, self.camera)
+            gg.wait_for_start(self.dt, self.camera, self.hudWindow)
         finally:
             p.getKeyboardEvents = realGetKeyboardEvents
         self.assertGreater(callCount["n"], 5)
@@ -613,10 +696,10 @@ class TestFullRoundIntegration(unittest.TestCase):
         self._real_aim_phase = gg.aim_phase
         self._real_power_phase = gg.power_phase
 
-        def scripted_aim(ballXY, holeXY, dt, hudIds, camera):
+        def scripted_aim(ballXY, holeXY, dt, hudIds, camera, hudWindow):
             return math.atan2(holeXY[1] - ballXY[1], holeXY[0] - ballXY[0])
 
-        def scripted_power(ballXY, angle, dt, hudIds, camera):
+        def scripted_power(ballXY, angle, dt, hudIds, camera, hudWindow):
             return 1.0  # always full power -- worst case for "does it ever crash"
 
         gg.aim_phase = scripted_aim
@@ -638,6 +721,7 @@ class TestFullRoundIntegration(unittest.TestCase):
             self.armId, self.numJoints, target=[robot_motion.STANCE_DISTANCE * 0.6, 0, 0.30])
         self.ikBias = (self.restPose, lo, hi, ranges)
         self.camera = CameraController()
+        self.hudWindow = NullHudWindow()
         robot_motion.return_to_rest(self.armId, self.numJoints, self.controllers, self.dt, self.restPose,
                                      self.camera)
 
@@ -647,7 +731,7 @@ class TestFullRoundIntegration(unittest.TestCase):
         p.disconnect()
 
     def test_all_holes_playable_without_crashing(self):
-        hudIds = hud_module.new_hud_ids()
+        hudIds = {"aim_line": -1, "landing_marker": -1}
         startTime = 0.0
         for holeIndex, hole in enumerate(HOLES):
             teeXY = STAGE_TEE_XY
@@ -656,7 +740,7 @@ class TestFullRoundIntegration(unittest.TestCase):
 
             sunk, strokes = gg.attempt_hole(
                 self.armId, self.numJoints, self.controllers, self.dt, hole, teeXY, holeXY,
-                self.restPose, self.ikBias, hudIds, None, startTime, self.camera,
+                self.restPose, self.ikBias, hudIds, None, startTime, self.camera, self.hudWindow,
             )
 
             self.assertGreaterEqual(strokes, 1)

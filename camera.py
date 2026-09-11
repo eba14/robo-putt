@@ -1,45 +1,43 @@
-"""Free-look camera for Robo-Putt.
+"""Camera framing for Robo-Putt.
 
-Trackpad/mouse drag-to-orbit and scroll-to-zoom work normally (PyBullet's
-own built-in camera controls) -- this module layers keyboard shortcuts
-(,/. orbit, ;/' tilt, -/= zoom, / reset) on TOP of that instead of
-replacing it. An earlier version called resetDebugVisualizerCamera every
-single step with only this module's own stored yaw/pitch/distance, which
-silently undid any mouse/trackpad drag within a few milliseconds -- it
-looked like mouse control was simply broken. The fix is poll_and_apply's
-_sync_from_mouse() call: every step, before applying keyboard deltas, it
-reads PyBullet's actual current camera state back out (which already
-reflects whatever the mouse/trackpad just did) and adopts it as this
-object's own state, so the keyboard only ever nudges *from* wherever the
-mouse left it, never stomps over it.
+Orbit and zoom are PyBullet's own native mouse/trackpad camera control --
+Alt+drag (or Ctrl+drag) to orbit, scroll/pinch to zoom -- completely
+untouched. Two earlier versions of this module tried to *layer* a custom
+keyboard scheme on top by calling resetDebugVisualizerCamera every single
+simulation step (first unconditionally, then "synced" by reading the
+camera back out first), and in both cases the player reported the mouse
+still didn't work; a third round of testing after removing that per-frame
+interference *still* found no response to a plain drag. Confirmed directly
+against PyBullet's own documented default (not assumed, after being wrong
+about the cause twice already): plain left-drag does nothing in its GUI at
+all -- orbit/pan/zoom all require holding Alt or Ctrl while dragging. That
+was the actual, whole explanation the entire time; the per-frame-stomping
+fix below was a real bug too, just not this one. This module still just
+stops touching the camera at all except at the few explicit moments that
+need a specific framing (round start, each new hole) -- there is then
+nothing left to conflict with the mouse, by construction, not by careful
+synchronization -- but the Alt/Ctrl requirement itself is PyBullet's, not
+something any amount of Python-side changes here could ever alter.
 
-These bindings avoid two separate failure modes found the hard way:
-1. Plain letter keys -- PyBullet's GUI has its own hardcoded, undocumented
-   single-letter debug shortcuts at the renderer level that fire
-   independently of this module's key handling and can't be intercepted
-   or disabled from Python (confirmed empirically: 'w' toggles a
-   wireframe overlay, 'a' toggles collision-box display, 'j'/'k'/'l'
-   toggle joint/link frame overlays, 'g' toggles GUI panels).
-2. The Home/End/Insert/Delete/Page-Up/Page-Down navigation cluster -- an
-   earlier version used these instead, on the reasoning that they're
-   special B3G_* keys pybullet has no reserved meaning for. True, but many
-   laptop keyboards only expose that whole cluster via an Fn combo, which
-   made zoom (and likely orbit/tilt too) simply not register on such a
-   keyboard -- not a code bug, but unusable all the same.
-Plain ASCII punctuation on the main row sidesteps both: it's guaranteed
-present without a modifier on virtually any keyboard, and PyBullet's
-reserved shortcuts are documented/observed only on mnemonic letters, never
-on punctuation.
+The only keyboard control left is zoom, on '-' and '=' -- a low-risk
+backup for a trackpad/mouse that isn't captured by the game window, kept
+deliberately minimal (one dedicated key per action, no modifiers, no
+combos) rather than the seven-key orbit/tilt/zoom/reset scheme this
+replaced. Plain ASCII punctuation, not letters: PyBullet's GUI has its own
+hardcoded, undocumented single-letter debug shortcuts (confirmed
+empirically -- 'w' toggles a wireframe overlay, 'a' collision boxes,
+'j'/'k'/'l' joint/link frames, 'g' GUI panels) that fire at the renderer
+level no matter what this module does with getKeyboardEvents(), so any
+letter risks silently colliding with one.
 
-CameraController is threaded explicitly through every per-step loop as a
-parameter (consistent with how numJoints/controllers/dt/ikBias already
-work in this codebase) rather than a module-level global -- poll_and_apply
-is the single, mandatory way any loop advances the simulation while this
-is wired in: it calls p.getKeyboardEvents() exactly once. PyBullet's
-KEY_WAS_TRIGGERED/KEY_WAS_RELEASED flags are edge-triggered and only
-surface on the call where the edge occurred, so a second
-p.getKeyboardEvents() call within the same step can silently miss a
-keypress that already fired -- don't add one.
+All HUD/status text has moved out of this 3D view entirely, into a
+separate real 2D window (see hud_window.py) -- PyBullet's debug text has
+no font choice and, being placed at a 3D world position rather than a
+fixed screen position, can never actually stay pinned near the top of the
+screen the way a real HUD does. poll_and_apply pumps that window's event
+queue every step via self.hud (see hud_window.HudWindow.pump) so it stays
+responsive through long swing/walk animations between actual content
+updates.
 """
 import time
 
@@ -48,108 +46,78 @@ import pybullet as p
 DEFAULT_YAW = 50.0
 DEFAULT_PITCH = -48.0
 
-YAW_SPEED = 70.0       # degrees/second while ,/. held
-PITCH_SPEED = 55.0     # degrees/second while ;/' held
-ZOOM_SPEED = 1.4        # meters/second while -/= held
-PITCH_MIN = -85.0       # clamped so it can never flip past looking straight down
-PITCH_MAX = -5.0        # or past looking near-level
+ZOOM_SPEED = 1.4      # meters/second while -/= held
 DISTANCE_MIN = 0.35
-DISTANCE_MAX = 9.0   # needs to comfortably fit the longest hole (~5.2m -> ~6.8m auto-fit distance)
+DISTANCE_MAX = 9.0    # comfortably fits the longest hole (~5.2m -> ~6.8m auto-fit distance)
 
-_KEY_ORBIT_LEFT = ord(',')
-_KEY_ORBIT_RIGHT = ord('.')
-_KEY_TILT_UP = ord(';')
-_KEY_TILT_DOWN = ord("'")
 _KEY_ZOOM_IN = ord('-')
 _KEY_ZOOM_OUT = ord('=')
-_KEY_RESET = ord('/')
 
 
 class CameraController:
-    def __init__(self, yaw=DEFAULT_YAW, pitch=DEFAULT_PITCH, distance=1.0, target=(0.0, 0.0, 0.02)):
-        self.yaw = yaw
-        self.pitch = pitch
+    def __init__(self, distance=1.0, target=(0.0, 0.0, 0.02)):
         self.distance = distance
         self.target = list(target)
-        self._holeDistance = distance    # what reset restores distance/target to --
-        self._holeTarget = list(target)  # "this hole's" default framing, not a global constant
+        # Set by golf_game.py to a hud_window.HudWindow instance, if any --
+        # poll_and_apply pumps its event queue every step (see hud below)
+        # so that separate window never sits long enough between explicit
+        # content updates to get flagged "Not Responding" by Windows. Kept
+        # as an attach-after-construction attribute (not a constructor
+        # param) so every existing call site building a bare
+        # CameraController() -- including the whole test suite -- doesn't
+        # need to know this exists.
+        self.hud = None
 
-    def handle_keys(self, keys, dt):
-        if keys.get(_KEY_ORBIT_LEFT, 0) & p.KEY_IS_DOWN:
-            self.yaw -= YAW_SPEED * dt
-        if keys.get(_KEY_ORBIT_RIGHT, 0) & p.KEY_IS_DOWN:
-            self.yaw += YAW_SPEED * dt
-        if keys.get(_KEY_TILT_UP, 0) & p.KEY_IS_DOWN:
-            self.pitch -= PITCH_SPEED * dt
-        if keys.get(_KEY_TILT_DOWN, 0) & p.KEY_IS_DOWN:
-            self.pitch += PITCH_SPEED * dt
-        self.pitch = max(PITCH_MIN, min(PITCH_MAX, self.pitch))
-
-        if keys.get(_KEY_ZOOM_IN, 0) & p.KEY_IS_DOWN:
-            self.distance = self.distance - ZOOM_SPEED * dt
-        if keys.get(_KEY_ZOOM_OUT, 0) & p.KEY_IS_DOWN:
-            self.distance = self.distance + ZOOM_SPEED * dt
-        # Unconditional, not just inside the two branches above -- distance
-        # can also arrive here from a mouse/trackpad scroll (see
-        # _sync_from_mouse), which needs the same clamp the keyboard gets.
-        self.distance = max(DISTANCE_MIN, min(DISTANCE_MAX, self.distance))
-
-        if keys.get(_KEY_RESET, 0) & p.KEY_WAS_TRIGGERED:
-            self.yaw, self.pitch = DEFAULT_YAW, DEFAULT_PITCH
-            self.distance = self._holeDistance
-            self.target = list(self._holeTarget)
-
-    def follow(self, position):
-        """Track a moving position (the ball) without touching yaw/pitch/
-        distance -- doesn't fight whatever orbit/zoom the player has set."""
-        self.target[0], self.target[1] = position[0], position[1]
+    def frame(self, target, distance, yaw=DEFAULT_YAW, pitch=DEFAULT_PITCH):
+        """Point the camera at an explicit target/distance right now -- the
+        only thing in this module that actually calls
+        resetDebugVisualizerCamera. Used once at round start and once per
+        new hole; never on a per-simulation-step basis (see module
+        docstring for why)."""
+        self.target = list(target)
+        self.distance = distance
+        p.resetDebugVisualizerCamera(distance, yaw, pitch, self.target)
 
     def recenter(self, target, laneLength):
-        """Called once per new hole: re-centers on the new hole and
-        auto-fits distance to its length, but deliberately leaves yaw/
-        pitch alone -- preserves the player's orbit across holes instead
-        of hard-resetting it like this replaced."""
-        self.target = [target[0], target[1], 0.02]
-        # 1.6x rather than a tighter multiplier -- the robot arm itself is a
-        # large object sitting right at the tee end of the frame, and a
-        # tight default distance let it dominate/loom over the shot instead
-        # of reading as "a robot playing a course" at a comfortable scale.
-        self.distance = max(1.4, laneLength * 1.6)
-        self._holeDistance = self.distance
-        self._holeTarget = list(self.target)
+        """Called once per new hole: frames the new hole, auto-fitting
+        distance to its length. 1.6x rather than a tighter multiplier --
+        the robot arm itself is a large object right at the tee end of the
+        frame, and a tight default distance let it loom over the shot
+        instead of reading as "a robot playing a course" at a comfortable
+        scale."""
+        self.frame([target[0], target[1], 0.02], max(1.4, laneLength * 1.6))
 
-    def apply(self):
-        p.resetDebugVisualizerCamera(self.distance, self.yaw, self.pitch, self.target)
-
-    def _sync_from_mouse(self):
-        """Adopt whatever yaw/pitch/distance PyBullet's own mouse/trackpad
-        camera handling last produced, so this step's apply() re-commits
-        that instead of clobbering it. See the module docstring -- this is
-        what makes mouse/trackpad orbiting and scroll-to-zoom actually work
-        alongside the keyboard scheme instead of being fought every frame.
-
-        Only meaningful in GUI mode: getDebugVisualizerCamera() has no real
-        viewer to read in DIRECT mode (headless, used by the test suite)
-        and measurably returns yaw=pitch=distance=0 there always -- syncing
-        from that would zero out the camera every single step regardless
-        of keys pressed, silently breaking every headless camera test.
-        Confirmed directly (not assumed) via a throwaway DIRECT-mode
-        script before relying on this guard."""
+    def handle_zoom_keys(self, keys, dt):
+        """The one remaining keyboard control. Reads PyBullet's own current
+        distance first (so it starts from wherever the player's mouse
+        scroll left it, not from a stale stored value) and only writes
+        back if a zoom key is actually held -- otherwise this never calls
+        resetDebugVisualizerCamera at all, leaving the mouse fully alone."""
+        zoomIn = keys.get(_KEY_ZOOM_IN, 0) & p.KEY_IS_DOWN
+        zoomOut = keys.get(_KEY_ZOOM_OUT, 0) & p.KEY_IS_DOWN
+        if not (zoomIn or zoomOut):
+            return
         try:
-            if p.getConnectionInfo().get("connectionMethod") != p.GUI:
-                return
             camInfo = p.getDebugVisualizerCamera()
         except p.error:
             return
-        self.yaw, self.pitch, self.distance = camInfo[8], camInfo[9], camInfo[10]
+        distance, yaw, pitch, target = camInfo[10], camInfo[8], camInfo[9], camInfo[11]
+        if zoomIn:
+            distance -= ZOOM_SPEED * dt
+        if zoomOut:
+            distance += ZOOM_SPEED * dt
+        distance = max(DISTANCE_MIN, min(DISTANCE_MAX, distance))
+        p.resetDebugVisualizerCamera(distance, yaw, pitch, target)
 
-    def poll_and_apply(self, dt, followPosition=None):
+    def poll_and_apply(self, dt):
+        """Advance the simulation by one step and return this step's key
+        events, for the aim/power input loops to read their own controls
+        (Left/Right/Up/Down/Enter) from. Applies zoom-key input if any is
+        held; otherwise touches nothing about the camera."""
         keys = p.getKeyboardEvents()
-        self._sync_from_mouse()
-        self.handle_keys(keys, dt)
-        if followPosition is not None:
-            self.follow(followPosition)
-        self.apply()
+        self.handle_zoom_keys(keys, dt)
+        if self.hud is not None:
+            self.hud.pump()
         p.stepSimulation()
         time.sleep(dt)
         return keys

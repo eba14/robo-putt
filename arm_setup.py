@@ -2,7 +2,7 @@ import pybullet as p
 import pybullet_data
 
 def setup_simulation(includeTable=True, backgroundColor=(0.85, 0.88, 0.92), groundColor=None,
-                      extraConnectOptions=""):
+                      extraConnectOptions="", spawnPedestal=True):
     br, bg, bb = backgroundColor
     physicsClient = p.connect(
         p.GUI,
@@ -43,17 +43,23 @@ def setup_simulation(includeTable=True, backgroundColor=(0.85, 0.88, 0.92), grou
                             lineColorRGB=[0.6, 0.6, 0.6], lineWidth=1, lifeTime=0)
 
     # Small static pedestal under the arm's base, purely visual -- a short
-    # dark cylinder the arm appears to be "mounted" on, mass=0 so it's fixed.
+    # dark cylinder the arm appears to be "mounted" on, mass=0 so it's fixed
+    # in the world. Skippable: Robo-Putt relocates the arm's own base
+    # around the course every shot (see robot_motion.move_base_to_stance),
+    # so a pedestal fixed at the world origin would get visually stranded
+    # the moment the arm walks away from it -- the arm's own base link
+    # already reads fine as its "foot" without a separate fixed prop.
     pedestalHeight = 0.05
-    pedestalCollision = p.createCollisionShape(p.GEOM_CYLINDER, radius=0.12, height=pedestalHeight)
-    pedestalVisual = p.createVisualShape(p.GEOM_CYLINDER, radius=0.12, length=pedestalHeight,
-                                          rgbaColor=[0.25, 0.25, 0.28, 1])
-    p.createMultiBody(
-        baseMass=0,
-        baseCollisionShapeIndex=pedestalCollision,
-        baseVisualShapeIndex=pedestalVisual,
-        basePosition=[0, 0, pedestalHeight / 2],
-    )
+    if spawnPedestal:
+        pedestalCollision = p.createCollisionShape(p.GEOM_CYLINDER, radius=0.12, height=pedestalHeight)
+        pedestalVisual = p.createVisualShape(p.GEOM_CYLINDER, radius=0.12, length=pedestalHeight,
+                                              rgbaColor=[0.25, 0.25, 0.28, 1])
+        p.createMultiBody(
+            baseMass=0,
+            baseCollisionShapeIndex=pedestalCollision,
+            baseVisualShapeIndex=pedestalVisual,
+            basePosition=[0, 0, pedestalHeight / 2],
+        )
 
     # A small table off to the side, within view, as a scene prop the arm
     # isn't interacting with yet but reads as "a workspace" rather than an

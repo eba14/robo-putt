@@ -31,28 +31,58 @@ env (see below); the score/course tests run in any plain Python.
 
 ## Robo-Putt
 
-Click the PyBullet window first so it has keyboard/mouse focus. A title screen greets
-you first ("Press ENTER to start") -- the round timer doesn't start until you do, so
-take a moment to get oriented with the camera. Each hole then opens with a brief title
-card (hole number, name, par) before play begins.
+Two windows open: PyBullet's own 3D view (the course, the robot, the ball -- click
+**this** window so it has keyboard/mouse focus, since that's the one that reads your
+input) and a small second window that's the real 2D HUD (strokes/timer/hole/par/best,
+the power meter, prompts) -- see "Two windows, on purpose" below for why. A title screen
+greets you first ("Press ENTER to start") -- the round timer doesn't start until you do,
+so take a moment to get oriented with the camera. Each hole then opens with a brief
+title card (hole number, name, par) before play begins.
 
 Per putt, two explicit steps:
 
 1. **Aim**: `Left`/`Right` arrows adjust direction (offset from the auto-suggested line
    to the hole), `Enter`/`Space` confirms.
-2. **Power**: `Up`/`Down` arrows adjust a power bar (hold `Left`/`Right` at the same time
-   for finer adjustment), `Enter`/`Space` confirms and putts.
+2. **Power**: `Up`/`Down` arrows adjust power -- one key each, no modifier; the step
+   size itself ramps up the longer you hold it, so a tap nudges precisely and a hold
+   sweeps quickly, both from the same key. Starts at 1% (a near-dead-stop tap), so
+   nothing launches harder than what you actually dial in. `Enter`/`Space` confirms and
+   putts.
 
-**Camera** (works at any point during your turn): drag to orbit and scroll/pinch to
-zoom, same as any 3D viewer -- trackpad gestures work here too. On top of that, keyboard
-shortcuts do the same things: `,`/`.` orbit, `;`/`'` tilt, `-`/`=` zoom, `/` resets to
-the current hole's default framing. Deliberately not plain letter keys for the
-keyboard shortcuts -- PyBullet's GUI has its own hardcoded, undocumented debug shortcuts
-on letters like `w` (wireframe overlay), `a` (collision boxes), and `j`/`k`/`l`
-(joint/link frames) that fire at the renderer level no matter what this game does with
-`p.getKeyboardEvents()`, so any letter choice risks silently colliding with one. The
-view re-centers on each new hole automatically but keeps whatever angle you last set
-(mouse-driven or keyboard-driven), so it stops fighting you hole to hole.
+**Camera** (works at any point during your turn, in the 3D window): hold **Alt** (or
+Ctrl) and drag to orbit, scroll/pinch to zoom -- that's PyBullet's own built-in camera
+control, confirmed against its documented default rather than assumed. A *plain* drag
+with no modifier key held does nothing at all in PyBullet's GUI, by design -- not a bug
+in this game, and not something fixable from the Python side. `-`/`=` zoom the same way
+as a low-risk keyboard backup. Deliberately not plain letter keys for that backup --
+PyBullet's GUI has its own hardcoded, undocumented debug shortcuts on letters like `w`
+(wireframe overlay), `a` (collision boxes), and `j`/`k`/`l` (joint/link frames) that fire
+at the renderer level no matter what this game does with `p.getKeyboardEvents()`, so any
+letter choice risks silently colliding with one. The view re-centers on each new hole
+automatically but keeps whatever angle you last set, so it stops fighting you hole to
+hole.
+
+### Two windows, on purpose
+
+Every earlier version of the HUD drew its text as 3D debug text inside the PyBullet
+view itself (`p.addUserDebugText`). That has a hard ceiling no amount of position-tuning
+can fix: it places text at a 3D *world* position, not a fixed screen position, so it
+drifts around (and behind the robot) with every camera move, and PyBullet's debug-text
+renderer has no font choice at all -- position, size, and color are the only options.
+
+The tempting single-window fix -- grab PyBullet's rendered frame every step
+(`getCameraImage`) and composite a real 2D overlay on top of it -- was measured directly
+on this machine before committing to anything: PyBullet's headless frame capture only
+manages ~5-7 fps even at modest resolution (no GPU acceleration available off-screen
+here, on either the software or "hardware" renderer path), which would make the game
+itself choppy just to get better-looking text. That's a bad trade. `hud_window.py` is
+the alternative that gets the actual win (a real font, a fixed on-screen position, no
+overlap bugs) without that cost: PyBullet keeps its own fast, hardware-accelerated GUI
+window exactly as before, and a second, independent, cheap-to-redraw `pygame` window
+(confirmed cheap directly too: 240 full redraws in ~50ms) handles the screen-anchored
+information. The aim line, the power line, and the landing marker stay 3D debug lines in
+the PyBullet window -- those are genuinely contextual/directional, at home in the 3D
+scene, unlike the strokes/timer/prompt text that needs to just always be readable.
 
 The robot doesn't move during either input step -- once you confirm power, it relocates
 its own base to a stance behind the ball (facing your chosen direction) and plays a
@@ -91,12 +121,19 @@ The game is split by responsibility rather than one large file:
 - [robot_motion.py](robot_motion.py) -- IK solving, joint-space motion, and the
   base-repositioning stance mechanic.
 - [course_builder.py](course_builder.py) -- spawns/tears down one hole's course at a
-  time, plus the static ground backdrop and scenery.
+  time, plus the static ground backdrop and scenery. Fairway/rough surfaces are
+  textured (see [generate_textures.py](generate_textures.py) -- run it once to
+  regenerate `assets/*.png`, procedurally, no downloaded images) rather than flat
+  colors: a flat-colored plane still let PyBullet's default checkerboard ground show
+  through at the horizon, since `changeVisualShape`'s color only tints a plane's
+  existing texture rather than replacing it.
 - [ball.py](ball.py) -- ball physics, sink detection/animation, and the deterministic
   power-to-launch-speed mapping (`MIN_PUTT_SPEED`/`MAX_PUTT_SPEED`, calibrated against
   the ball's friction settings -- see `test_golf.py`'s `TestPuttPhysics`).
-- [camera.py](camera.py) -- the free-look `CameraController`.
-- [hud.py](hud.py) -- the on-screen strokes/timer/hole/best readout.
+- [camera.py](camera.py) -- the `CameraController`: native mouse orbit/zoom in the
+  PyBullet window, plus the `-`/`=` keyboard zoom backup.
+- [hud_window.py](hud_window.py) -- the separate 2D HUD window (strokes/timer/hole/par/
+  best, the power meter, prompts, title screens) -- see "Two windows, on purpose" above.
 - [scores.py](scores.py) / [course.py](course.py) -- persistence and hole-layout data (unchanged by the above).
 
 This is simulation-only right now -- there's no real hardware in the loop. If you want

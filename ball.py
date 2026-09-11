@@ -62,6 +62,30 @@ def _distance_to_speed(targetDistance):
     return table[-1][0]  # unreachable given the bounds checks above
 
 
+def power_to_distance(power):
+    """The straight-line roll distance a given power should produce --
+    linear in power by design (see power_to_speed). Exposed on its own
+    (not just as power_to_speed's internal step) so the power-phase HUD
+    can show the player an honest predicted distance marker instead of an
+    arbitrary bar length -- see golf_game.power_phase."""
+    power = max(0.0, min(1.0, power))
+    return _MIN_DISTANCE + power * (_MAX_DISTANCE - _MIN_DISTANCE)
+
+
+def power_color(power):
+    """Green (soft) -> yellow (medium) -> red (max power) as floats in
+    0..1, so the power indicator communicates "how hard" at a glance
+    instead of relying on the player to read the percentage text. Lives
+    here (not in golf_game.py, where it originated) so both the 3D power
+    line in the PyBullet view and the 2D power meter in hud_window.py's
+    separate panel share one definition instead of drifting apart."""
+    if power < 0.5:
+        t = power / 0.5
+        return [0.2 + 0.8 * t, 0.75, 0.2]
+    t = (power - 0.5) / 0.5
+    return [1.0, 0.75 - 0.6 * t, 0.2 - 0.05 * t]
+
+
 def power_to_speed(power):
     """Maps power to launch speed such that DISTANCE (not speed) scales
     linearly with power. Distance doesn't scale linearly with speed
@@ -71,9 +95,7 @@ def power_to_speed(power):
     Distance is what the player actually perceives and controls for, so
     that's what's linear in power here; speed is derived from it via the
     calibration table above (see test_golf.py's TestPowerToSpeed)."""
-    power = max(0.0, min(1.0, power))
-    targetDistance = _MIN_DISTANCE + power * (_MAX_DISTANCE - _MIN_DISTANCE)
-    return _distance_to_speed(targetDistance)
+    return _distance_to_speed(power_to_distance(power))
 
 
 def spawn_ball(position):
