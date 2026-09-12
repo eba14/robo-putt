@@ -1,10 +1,9 @@
 import pybullet as p
 import time
-from arm_setup import setup_simulation
+from arm.simulation import setup_simulation
 
 def run_interactive():
-    armId = setup_simulation()
-    numJoints = p.getNumJoints(armId)
+    setup_simulation()
 
     # Joints are already left in VELOCITY_CONTROL with force=0 by
     # setup_simulation(), so the arm is limp under gravity -- no PID,

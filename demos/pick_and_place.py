@@ -1,7 +1,7 @@
 import pybullet as p
 import time
-from arm_setup import setup_simulation
-from arm_controller import build_controllers, apply_control_step
+from arm.simulation import setup_simulation
+from arm.controller import build_controllers, apply_control_step
 
 def move_to(armId, numJoints, endEffectorIndex, targetPos, controllers, dt, steps=600, label=""):
     jointAngles = p.calculateInverseKinematics(

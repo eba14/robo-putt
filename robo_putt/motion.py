@@ -13,11 +13,25 @@ import math
 
 import pybullet as p
 
-from arm_controller import apply_control_step
+from arm.controller import apply_control_step
 
 END_EFFECTOR_INDEX = 6
 
-TRANSIT_HEIGHT = 0.22   # safe travel height, well above the ball, for repositioning
+# Reaching both high AND close to the arm's own base is a bad kinematic zone
+# for this specific 7-DOF arm -- confirmed empirically (swept a grid of
+# forward-reach/height targets and checked, via forward kinematics, whether
+# calculateInverseKinematics's solution actually stayed within joint 4's
+# real +-2.094 rad limit): close+high targets consistently needed joint 4
+# to go to -2.3 to -2.7 rad, physically impossible, while low or far-enough
+# targets converged cleanly. That's what "the arm's posture looks weird/
+# unnatural" actually was -- not a rendering or a tuning issue, but PyBullet
+# silently returning a joint-limit-violating "solution" for those targets
+# (see solve_ik's docstring for the general-purpose fix: clamping). This
+# constant specifically stays LOW (not "well above the ball" in an
+# absolute sense, just meaningfully above it -- the ball is ~0.02-0.035m)
+# so the lift/travel/descend waypoint in safe_move_to never lands back in
+# that bad zone.
+TRANSIT_HEIGHT = 0.10   # safe travel height, above the ball, for repositioning
 REST_STEPS = 260        # steps to settle into the rest pose (needs to fully converge
                          # regardless of how far the previous swing left the arm -- a
                          # partial reset reseeds later IK solves inconsistently). A prior
@@ -29,10 +43,32 @@ REST_STEPS = 260        # steps to settle into the rest pose (needs to fully con
 APPROACH_STEPS = 300    # move into position (per leg of a lift/travel/descend move).
                          # Same reasoning as REST_STEPS above -- restored from an
                          # unverified 200.
+SETTLE_STEPS = 200      # held at the final target, after interpolating into it, before
+                         # considering a move "done". Confirmed directly this is necessary,
+                         # not just cautious: interpolating a large joint-space move (e.g.
+                         # returning to rest from wherever a swing left the arm) still left
+                         # a real, measured residual error afterward -- up to ~0.17 rad on
+                         # some joints, immediately -- because the PID hasn't fully caught up
+                         # to the ramp by the time it ends. That's what "unnatural arm
+                         # posture" actually was: code that assumed a commanded pose had been
+                         # reached the instant the loop finished, without checking. This
+                         # extra hold measurably closes it to near-exact (~0.0003 rad).
 
 # The robot's base relocates to this fixed distance behind the ball, facing
 # it, before every single shot -- see the module docstring.
-STANCE_DISTANCE = 0.32
+#
+# 0.32 (the original value) put the backswing/impact/follow-through points
+# only ~0.22-0.42m in front of the base -- right at the ragged edge of a
+# kinematically bad zone for this arm (reaching both close-in AND anywhere
+# near the ball's low height needs joint 4 to approach its real +-2.094 rad
+# limit). Confirmed directly, not assumed: ran repeated randomized trials
+# (varied tee position/shot angle) measuring actual end-effector position
+# error after solving/holding each swing keyframe. At 0.32, worst-case error
+# across trials was ~0.18m -- a badly wrong pose, which is what "unnatural
+# arm posture, especially at the moment it strikes the ball" actually was.
+# At 0.50, the same trials stayed within ~0.05m worst case -- comfortably
+# inside the valid zone instead of teetering on its boundary.
+STANCE_DISTANCE = 0.50
 BASE_HEIGHT = 0.05
 BASE_MOVE_STEPS = 70  # floor: even a negligible reposition takes at least this many
                        # steps, so it never looks like an instant snap either
@@ -45,7 +81,19 @@ def compute_rest_pose(armId, numJoints, target):
     angles (not a world position), returning to it later reproduces the
     same *local* configuration regardless of where the base has since
     moved to. Also returns the joint limit arrays so every later IK call
-    can use the same null-space bias, keeping every solve consistent."""
+    can clamp its own solution the same way (see solve_ik).
+
+    Solves WITHOUT passing lowerLimits/upperLimits/jointRanges to
+    calculateInverseKinematics, then clamps the raw result to those limits
+    itself. That's deliberate, not an oversight: PyBullet's own "null
+    space" method (triggered by passing those three together) turned out
+    to converge to a badly wrong position for exactly the kind of target
+    this function solves for -- confirmed directly (forward-kinematics-
+    checked the returned joint angles against the actual target) -- while
+    an unconstrained solve followed by a manual clamp lands close to the
+    target AND stays within real joint limits. The unconstrained solve's
+    own small residual (a few cm) is far preferable to the null-space
+    method's much larger, silent one."""
     lowerLimits, upperLimits, jointRanges = [], [], []
     for j in range(numJoints):
         info = p.getJointInfo(armId, j)
@@ -55,15 +103,20 @@ def compute_rest_pose(armId, numJoints, target):
     restGuess = [0.0] * numJoints
     pose = p.calculateInverseKinematics(
         armId, END_EFFECTOR_INDEX, target,
-        lowerLimits=lowerLimits, upperLimits=upperLimits,
-        jointRanges=jointRanges, restPoses=restGuess,
+        restPoses=restGuess,
         maxNumIterations=200, residualThreshold=1e-5,
     )
-    return list(pose), lowerLimits, upperLimits, jointRanges
+    pose = [max(lowerLimits[j], min(upperLimits[j], pose[j])) for j in range(numJoints)]
+    return pose, lowerLimits, upperLimits, jointRanges
 
 
 def return_to_rest(armId, numJoints, controllers, dt, restPose, camera, steps=REST_STEPS):
-    for _ in range(steps):
+    # Ramp into restPose (not a single constant-target jump) then hold it
+    # for SETTLE_STEPS -- see SETTLE_STEPS's comment for why both halves
+    # are necessary, not just the ramp.
+    currentAngles = [p.getJointState(armId, j)[0] for j in range(numJoints)]
+    interpolate_joints(armId, numJoints, controllers, dt, currentAngles, restPose, steps, camera)
+    for _ in range(SETTLE_STEPS):
         apply_control_step(armId, numJoints, restPose, controllers, dt)
         camera.poll_and_apply(dt)
 
@@ -99,27 +152,60 @@ def solve_ik(armId, targetPos, ikBias, targetOrientation=None, seedPose=None):
     discontinuous target for it to interpolate toward. Passing the arm's
     own current joint angles as seedPose keeps every fresh solve biased
     toward continuing from wherever the arm already is, not snapping back
-    toward a fixed distant reference."""
+    toward a fixed distant reference.
+
+    Deliberately does NOT pass lowerLimits/upperLimits/jointRanges to
+    calculateInverseKinematics, even though ikBias carries them -- that
+    combination is PyBullet's "null space" method, and it was directly
+    confirmed (forward-kinematics-checked against real swing targets) to
+    silently converge to solutions tens of centimeters from the actual
+    target while still overshooting joint 4's real +-2.094 rad limit by
+    up to half a radian. That's what an "unnatural arm posture, especially
+    at the moment it strikes the ball" turned out to actually be: not a
+    rendering issue, a wrong IK result the code trusted without checking.
+    Solving with just position (+ the restPoses bias) converges properly;
+    the clamp afterward is what actually guarantees the physical joint
+    limit, cheaply, regardless of which target is asked for."""
     restPose, lowerLimits, upperLimits, jointRanges = ikBias
     nullSpaceBias = seedPose if seedPose is not None else restPose
     kwargs = {}
     if targetOrientation is not None:
         kwargs["targetOrientation"] = targetOrientation
-    return p.calculateInverseKinematics(
+    solution = p.calculateInverseKinematics(
         armId, END_EFFECTOR_INDEX, targetPos,
-        lowerLimits=lowerLimits, upperLimits=upperLimits, jointRanges=jointRanges, restPoses=nullSpaceBias,
+        restPoses=nullSpaceBias,
         maxNumIterations=200, residualThreshold=1e-5, **kwargs,
     )
+    return [max(lowerLimits[j], min(upperLimits[j], solution[j])) for j in range(len(solution))]
 
 
-def move_to(armId, numJoints, controllers, dt, targetPos, steps, ikBias, camera):
-    # Seed from the arm's actual current configuration, not ikBias's static
-    # rest pose -- see solve_ik's docstring. This is what keeps a multi-leg
-    # move (e.g. safe_move_to's transit-then-descend) from re-biasing the
-    # elbow back toward a distant neutral pose partway through.
+def move_to(armId, numJoints, controllers, dt, targetPos, steps, ikBias, camera, seedPose=None):
+    # Seed from the arm's actual current configuration by default, not
+    # ikBias's static rest pose -- see solve_ik's docstring. This is what
+    # keeps a multi-leg move (e.g. safe_move_to's transit-then-descend)
+    # from re-biasing the elbow back toward a distant neutral pose
+    # partway through.
+    #
+    # That default is wrong, though, for a move that deliberately crosses
+    # into a very different region of the workspace than wherever the arm
+    # currently is (e.g. the swing's rest-pose -> backswing-point
+    # approach) -- biasing toward a current pose that belongs to a
+    # different self-motion branch than the target needs can pull the
+    # solver into a badly wrong local solution instead of the good one a
+    # neutral seed finds cleanly (confirmed directly: measured actual
+    # end-effector error after each solve, not assumed). Callers making
+    # that kind of large, cross-region move should pass their own
+    # seedPose (e.g. [0.0]*numJoints) to opt out of the continuity bias
+    # for just that one call.
     currentAngles = [p.getJointState(armId, j)[0] for j in range(numJoints)]
-    jointAngles = solve_ik(armId, targetPos, ikBias, seedPose=currentAngles)
-    for _ in range(steps):
+    if seedPose is None:
+        seedPose = currentAngles
+    jointAngles = solve_ik(armId, targetPos, ikBias, seedPose=seedPose)
+    # Ramp into jointAngles (not a single constant-target jump) then hold
+    # it for SETTLE_STEPS -- see SETTLE_STEPS's comment for why both
+    # halves are necessary, not just the ramp.
+    interpolate_joints(armId, numJoints, controllers, dt, currentAngles, jointAngles, steps, camera)
+    for _ in range(SETTLE_STEPS):
         apply_control_step(armId, numJoints, jointAngles, controllers, dt)
         camera.poll_and_apply(dt)
 
@@ -140,14 +226,6 @@ def interpolate_joints(armId, numJoints, controllers, dt, startAngles, endAngles
         angles = [startAngles[j] + (endAngles[j] - startAngles[j]) * t for j in range(numJoints)]
         apply_control_step(armId, numJoints, angles, controllers, dt)
         camera.poll_and_apply(dt)
-
-
-def safe_move_to(armId, numJoints, controllers, dt, targetXY, targetZ, ikBias, camera):
-    """Reposition without sweeping through the ball: travel to the
-    destination XY at a safe height, then descend straight down."""
-    move_to(armId, numJoints, controllers, dt, [targetXY[0], targetXY[1], TRANSIT_HEIGHT], APPROACH_STEPS,
-            ikBias, camera)
-    move_to(armId, numJoints, controllers, dt, [targetXY[0], targetXY[1], targetZ], APPROACH_STEPS, ikBias, camera)
 
 
 WALK_SPEED = 1.2         # m/s -- how fast the base translates during a reposition
@@ -209,10 +287,10 @@ def move_base_to_stance(armId, numJoints, controllers, restPose, ballXY, directi
 
 
 def attach_putter(armId):
-    """A purely cosmetic putter head fixed to the end effector -- no
-    collision shape, so it can't itself interfere with the ball; the
-    ball's motion is driven deterministically (see ball.power_to_speed),
-    not by this prop's contact physics.
+    """A cosmetic putter head fixed to the end effector -- no collision
+    shape, so it can't itself interfere with the ball; the ball's motion
+    is driven deterministically (see ball.power_to_speed), not by this
+    prop's contact physics.
 
     The attachment offset is small and close to the end effector's own
     frame origin (rather than offset further along the wrist) so the
@@ -221,10 +299,30 @@ def attach_putter(armId):
     position -- is reached. A larger offset here would visibly separate
     "where the putter looks like it is" from "where impact actually
     happens", which is a more likely source of the swing looking wrong
-    than any timing issue."""
+    than any timing issue.
+
+    Two details here turned out to matter far more than either looks like
+    it should, confirmed directly (measured actual joint tracking error
+    before/after each): baseMass=0 (a "static" body in PyBullet) combined
+    with a JOINT_FIXED constraint to a body that's actively being moved
+    (the arm) is an ill-posed constraint -- PyBullet has to inject a
+    force into a zero-mass body to keep dragging it along, which isn't
+    physically well-defined, and it showed up as a large, PERMANENT
+    torque disturbance fighting every single arm movement for the rest of
+    the game, not just a one-time glitch at creation. A small real mass
+    fixes that. Separately, spawning the head at the world origin (while
+    the arm's actual end effector was already somewhere else entirely)
+    made the constraint solver slam it into place with a large one-time
+    correction on top of that. Between the two, this was the single
+    biggest reason the arm's motion ever looked "unnatural" -- not a
+    rendering issue or a tuning issue, an ill-posed constraint quietly
+    fighting the controller on every move since the moment it was
+    created."""
+    eeState = p.getLinkState(armId, END_EFFECTOR_INDEX, computeForwardKinematics=True)
+    eePos, eeOrn = eeState[0], eeState[1]
     headVisual = p.createVisualShape(p.GEOM_BOX, halfExtents=[0.014, 0.05, 0.02], rgbaColor=[0.72, 0.74, 0.78, 1])
-    headId = p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=headVisual,
-                                basePosition=[0, 0, 0])
+    headId = p.createMultiBody(baseMass=0.02, baseCollisionShapeIndex=-1, baseVisualShapeIndex=headVisual,
+                                basePosition=eePos, baseOrientation=eeOrn)
     p.createConstraint(
         parentBodyUniqueId=armId, parentLinkIndex=END_EFFECTOR_INDEX,
         childBodyUniqueId=headId, childLinkIndex=-1,

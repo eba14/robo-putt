@@ -1,43 +1,74 @@
 # RobotSim
 
 PyBullet simulation of a KUKA iiwa arm with PID + gravity-compensation
-joint control, driven by inverse kinematics targets.
+joint control, driven by inverse kinematics targets -- plus **Robo-Putt**,
+a 6-hole mini-golf game built on top of it.
+
+## Project layout
+
+```
+RobotSim/
+├── arm/            reusable KUKA iiwa control layer (sim setup, PID + gravity comp, gains)
+├── robo_putt/       the Robo-Putt game: swing/IK logic, course, ball physics, camera, HUD
+│   └── assets/      procedurally-generated grass textures (see generate_textures.py)
+├── demos/           standalone example scripts built on arm/ (pick-and-place, teleop, ...)
+├── tests/           the test suite
+├── play.py          entry point: `python play.py` launches Robo-Putt
+└── pyproject.toml   makes `arm` and `robo_putt` real installable packages (see Setup)
+```
+
+`arm/` has no knowledge of Robo-Putt; `robo_putt/` and `demos/` both depend on `arm/`,
+never on each other. That's deliberate: `arm/` is the reusable control layer, and
+everything else is a consumer of it.
 
 ## Setup
 
 ```
 python -m venv venv
 venv\Scripts\activate
-pip install -r requirements.txt
+pip install -e .
 ```
+
+`pip install -e .` (not `pip install -r requirements.txt`) is what makes `arm` and
+`robo_putt` importable as real packages regardless of which directory a script is run
+from -- `pyproject.toml` declares all the dependencies (pybullet, matplotlib, pygame,
+numpy, pillow), so this one command is the entire setup. Re-run it if you ever add a
+new top-level package.
 
 ## Modes
 
-- `python main.py` -- moves to a single fixed target, plots the end-effector trajectory afterward.
-- `python pick_and_place.py` -- grips a cube and moves it between two points.
-- `python teleop.py` -- WASDQE keyboard control of the end effector (click the PyBullet window first).
-- `python interactive.py` -- arm goes limp under gravity; drag links with the mouse.
-- `python golf_game.py` -- **Robo-Putt**: 6 separate mini-golf holes, played one at a
-  time. You choose the direction and power; the robot repositions itself and animates
-  the putt.
-- `python single_joint_test.py` / `python multi_target_test.py` -- headless (no GUI) accuracy checks used while tuning gains.
+- `python play.py` -- **Robo-Putt**: 6 separate mini-golf holes, played one at a time.
+  You choose the direction and power; the robot repositions itself and animates the
+  putt. See the [Robo-Putt](#robo-putt) section below.
+- `python demos/main.py` -- moves to a single fixed target, plots the end-effector
+  trajectory afterward.
+- `python demos/pick_and_place.py` -- grips a cube and moves it between two points.
+- `python demos/teleop.py` -- WASDQE keyboard control of the end effector (click the
+  PyBullet window first).
+- `python demos/interactive.py` -- arm goes limp under gravity; drag links with the
+  mouse.
+- `python demos/single_joint_test.py` / `python demos/multi_target_test.py` --
+  headless (no GUI) accuracy checks used while tuning gains.
 
-Each GUI mode keeps the PyBullet window open after it finishes -- close the window to exit.
+Each GUI mode keeps its window(s) open after it finishes -- close them to exit.
 
-Run `python -m unittest test_golf -v` to verify the game logic (hole layout, scoring,
-power-to-distance calibration, and a full headless playthrough of all 6 holes). See
-[test_golf.py](test_golf.py) -- the physics-dependent tests need the `robotsim` conda
-env (see below); the score/course tests run in any plain Python.
+Run `python -m unittest tests.test_golf -v` (from the repo root) to verify the game
+logic (hole layout, scoring, power-to-distance calibration, arm-tracking accuracy, and a
+full headless playthrough of all 6 holes). See [tests/test_golf.py](tests/test_golf.py)
+-- the physics-dependent tests need the `robotsim` conda env (see below); the
+score/course tests run in any plain Python.
 
 ## Robo-Putt
 
 Two windows open: PyBullet's own 3D view (the course, the robot, the ball -- click
 **this** window so it has keyboard/mouse focus, since that's the one that reads your
 input) and a small second window that's the real 2D HUD (strokes/timer/hole/par/best,
-the power meter, prompts) -- see "Two windows, on purpose" below for why. A title screen
-greets you first ("Press ENTER to start") -- the round timer doesn't start until you do,
-so take a moment to get oriented with the camera. Each hole then opens with a brief
-title card (hole number, name, par) before play begins.
+the power meter, prompts) -- see "Two windows, on purpose" below for why. They
+auto-position side by side on launch (Windows only -- a best-effort placement, not load
+bearing if it doesn't find the other window). A title screen greets you first ("Press
+ENTER to start") -- the round timer doesn't start until you do, so take a moment to get
+oriented with the camera. Each hole then opens with a brief title card (hole number,
+name, par) before play begins.
 
 Per putt, two explicit steps:
 
@@ -84,6 +115,13 @@ information. The aim line, the power line, and the landing marker stay 3D debug 
 the PyBullet window -- those are genuinely contextual/directional, at home in the 3D
 scene, unlike the strokes/timer/prompt text that needs to just always be readable.
 
+Also worth being explicit about, since it comes up: this can't be handed off to React or
+any other web/JS UI library. Those run in a browser or a Node/Electron process talking
+to a server -- there's no "import a design library into a Python desktop script" without
+standing up an actual second application (a web server + browser frontend + a socket
+streaming simulation state). `pygame` is the equivalent tool that actually fits this
+codebase: a real 2D drawing/font layer callable directly from the same Python process.
+
 The robot doesn't move during either input step -- once you confirm power, it relocates
 its own base to a stance behind the ball (facing your chosen direction) and plays a
 scripted putter-swing animation: backswing, a brief pause, then the strike and
@@ -99,45 +137,57 @@ previous hole's green, walls, and flag are torn down before the next one is buil
 distance, difficulty, and par (each with its own bank-shot obstacle), and a live
 strokes/par/timer HUD.
 
-Best total strokes/time and best-per-hole are saved to `scores.json` (gitignored --
-it's local play data, not part of the project) after each completed round, and shown
-in the HUD once you've got a personal best to beat.
+Best total strokes/time and best-per-hole are saved to `robo_putt/scores.json`
+(gitignored -- it's local play data, not part of the project) after each completed
+round, and shown in the HUD once you've got a personal best to beat.
 
-Hole layout lives in [course.py](course.py) -- each entry is a `distance` and `angleDeg`
-from the shared tee spot (`STAGE_TEE_XY`), plus `radius` and `difficulty`. `obstacles`
-(optional) is a list of bank-shot walls, each with `at` (0-1 fraction of the way to the
-hole), `lateralOffset` (how far off the lane centerline it's centered), and `length`;
-`course_builder.safe_obstacle_length()` clamps the length so a passable gap on the open
-side is always guaranteed, regardless of what's authored here. Because the robot's base
-relocates for every single shot, hole distance/angle can be anything -- there's no shared
-"reachable region" to worry about.
+Hole layout lives in [robo_putt/course.py](robo_putt/course.py) -- each entry is a
+`distance` and `angleDeg` from the shared tee spot (`STAGE_TEE_XY`), plus `radius` and
+`difficulty`. `obstacles` (optional) is a list of bank-shot walls, each with `at` (0-1
+fraction of the way to the hole), `lateralOffset` (how far off the lane centerline it's
+centered), and `length`; `course_builder.safe_obstacle_length()` clamps the length so a
+passable gap on the open side is always guaranteed, regardless of what's authored here.
+Because the robot's base relocates for every single shot, hole distance/angle can be
+anything -- there's no shared "reachable region" to worry about (that stance geometry is
+itself tuned and verified -- see `robo_putt/motion.py`'s `STANCE_DISTANCE` comment for
+how, and why the arm's actual swing accuracy is a genuinely load-bearing invariant,
+not just a visual nicety -- see `tests/test_golf.py`'s `TestSwingKeyframeAccuracy` and
+`TestPutterAttachment`).
 
 ### Code layout
 
-The game is split by responsibility rather than one large file:
+The game is split by responsibility rather than one large file (all within
+`robo_putt/`, built on the reusable arm control layer in `arm/`):
 
-- [golf_game.py](golf_game.py) -- orchestration: input phases, the swing sequence, the
-  top-level game loop. Start here.
-- [robot_motion.py](robot_motion.py) -- IK solving, joint-space motion, and the
+- [robo_putt/game.py](robo_putt/game.py) -- orchestration: input phases, the swing
+  sequence, the top-level game loop. Start here.
+- [robo_putt/motion.py](robo_putt/motion.py) -- IK solving, joint-space motion, and the
   base-repositioning stance mechanic.
-- [course_builder.py](course_builder.py) -- spawns/tears down one hole's course at a
-  time, plus the static ground backdrop and scenery. Fairway/rough surfaces are
-  textured (see [generate_textures.py](generate_textures.py) -- run it once to
-  regenerate `assets/*.png`, procedurally, no downloaded images) rather than flat
-  colors: a flat-colored plane still let PyBullet's default checkerboard ground show
-  through at the horizon, since `changeVisualShape`'s color only tints a plane's
-  existing texture rather than replacing it.
-- [ball.py](ball.py) -- ball physics, sink detection/animation, and the deterministic
-  power-to-launch-speed mapping (`MIN_PUTT_SPEED`/`MAX_PUTT_SPEED`, calibrated against
-  the ball's friction settings -- see `test_golf.py`'s `TestPuttPhysics`).
-- [camera.py](camera.py) -- the `CameraController`: native mouse orbit/zoom in the
-  PyBullet window, plus the `-`/`=` keyboard zoom backup.
-- [hud_window.py](hud_window.py) -- the separate 2D HUD window (strokes/timer/hole/par/
-  best, the power meter, prompts, title screens) -- see "Two windows, on purpose" above.
-- [scores.py](scores.py) / [course.py](course.py) -- persistence and hole-layout data (unchanged by the above).
+- [robo_putt/course_builder.py](robo_putt/course_builder.py) -- spawns/tears down one
+  hole's course at a time, plus the static ground backdrop and scenery. Fairway/rough
+  surfaces are textured (see [robo_putt/generate_textures.py](robo_putt/generate_textures.py)
+  -- run it once to regenerate `robo_putt/assets/*.png`, procedurally, no downloaded
+  images) rather than flat colors: a flat-colored plane still let PyBullet's default
+  checkerboard ground show through at the horizon, since `changeVisualShape`'s color
+  only tints a plane's existing texture rather than replacing it.
+- [robo_putt/ball.py](robo_putt/ball.py) -- ball physics, sink detection/animation, and
+  the deterministic power-to-launch-speed mapping (`MIN_PUTT_SPEED`/`MAX_PUTT_SPEED`,
+  calibrated against the ball's friction settings -- see `tests/test_golf.py`'s
+  `TestPuttPhysics`).
+- [robo_putt/camera.py](robo_putt/camera.py) -- the `CameraController`: native mouse
+  orbit/zoom in the PyBullet window, plus the `-`/`=` keyboard zoom backup.
+- [robo_putt/hud_window.py](robo_putt/hud_window.py) -- the separate 2D HUD window
+  (strokes/timer/hole/par/best, the power meter, prompts, title screens) -- see "Two
+  windows, on purpose" above.
+- [robo_putt/scores.py](robo_putt/scores.py) / [robo_putt/course.py](robo_putt/course.py)
+  -- persistence and hole-layout data (unchanged by the above).
+- [arm/simulation.py](arm/simulation.py) / [arm/controller.py](arm/controller.py) /
+  [arm/pid.py](arm/pid.py) / [arm/gains.py](arm/gains.py) -- the reusable KUKA arm
+  layer: PyBullet connection/scene setup, and PID + gravity-compensation joint control.
+  Nothing in here is golf-specific.
 
 This is simulation-only right now -- there's no real hardware in the loop. If you want
-to eventually run this on an actual arm, the natural seam is `arm_controller.py`'s
+to eventually run this on an actual arm, the natural seam is `arm/controller.py`'s
 `apply_control_step()`: it currently calls PyBullet's `setJointMotorControl2`, and would
 need to be swapped for calls into whatever real motor/driver API your hardware exposes.
 The IK/PID logic wouldn't need to change, though a real putter obviously can't set the

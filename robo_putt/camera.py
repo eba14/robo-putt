@@ -58,7 +58,7 @@ class CameraController:
     def __init__(self, distance=1.0, target=(0.0, 0.0, 0.02)):
         self.distance = distance
         self.target = list(target)
-        # Set by golf_game.py to a hud_window.HudWindow instance, if any --
+        # Set by game.py to a hud_window.HudWindow instance, if any --
         # poll_and_apply pumps its event queue every step (see hud below)
         # so that separate window never sits long enough between explicit
         # content updates to get flagged "Not Responding" by Windows. Kept

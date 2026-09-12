@@ -4,7 +4,7 @@ import pybullet_data
 def setup_simulation(includeTable=True, backgroundColor=(0.85, 0.88, 0.92), groundColor=None,
                       extraConnectOptions="", spawnPedestal=True):
     br, bg, bb = backgroundColor
-    physicsClient = p.connect(
+    p.connect(
         p.GUI,
         options=(f"--background_color_red={br} --background_color_green={bg} "
                  f"--background_color_blue={bb}{extraConnectOptions}"),

@@ -1,4 +1,4 @@
-# Layout for the "Robo-Putt" mini-golf mode (golf_game.py).
+# Layout for the "Robo-Putt" mini-golf mode (see game.py).
 #
 # Each hole is its own separate course, played one at a time: only one
 # hole's ground/walls/flag exist in the world at once (the previous hole's

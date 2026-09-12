@@ -14,7 +14,7 @@ import time
 
 import pybullet as p
 
-from course import BALL_RADIUS
+from robo_putt.course import BALL_RADIUS
 
 # End-effector contact height when striking -- roughly the ball's equator,
 # so the swing catches it side-on instead of pressing straight down on top.
@@ -76,7 +76,7 @@ def power_color(power):
     """Green (soft) -> yellow (medium) -> red (max power) as floats in
     0..1, so the power indicator communicates "how hard" at a glance
     instead of relying on the player to read the percentage text. Lives
-    here (not in golf_game.py, where it originated) so both the 3D power
+    here (not in game.py, where it originated) so both the 3D power
     line in the PyBullet view and the 2D power meter in hud_window.py's
     separate panel share one definition instead of drifting apart."""
     if power < 0.5:

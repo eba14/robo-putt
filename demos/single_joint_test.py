@@ -1,7 +1,7 @@
 import pybullet as p
 import pybullet_data
-from pid_controller import PIDController
-from joint_gains import JOINT_GAINS
+from arm.pid import PIDController
+from arm.gains import JOINT_GAINS
 
 def setup_test_sim():
     # Lightweight headless setup for automated testing -- no GUI, no visual

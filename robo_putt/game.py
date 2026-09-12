@@ -1,34 +1,38 @@
 """Robo-Putt: a 6-hole mini-golf mode for the KUKA iiwa arm sim.
 
 This module is the orchestrator -- input phases, the swing sequence, and
-the top-level game loop. The supporting pieces live in their own modules:
-robot_motion.py (IK/joint motion + the base-repositioning stance
-mechanic), course_builder.py (spawning/tearing down one hole's course at a
-time), ball.py (ball physics + the deterministic power-to-speed mapping),
-hud.py (the on-screen readout), camera.py (free-look camera), scores.py
-(persistence), course.py (hole layout data).
+the top-level game loop. The supporting pieces live in their own modules,
+all within this package: motion.py (IK/joint motion + the
+base-repositioning stance mechanic), course_builder.py (spawning/tearing
+down one hole's course at a time), ball.py (ball physics + the
+deterministic power-to-speed mapping), hud_window.py (the separate 2D HUD
+window), camera.py (free-look camera), scores.py (persistence), course.py
+(hole layout data). The reusable KUKA arm control layer (IK-independent
+simulation setup + PID/gravity-comp control) lives one level up, in arm/.
 """
 import math
 import time
 
 import pybullet as p
 
-from arm_setup import setup_simulation
-from arm_controller import build_controllers, apply_control_step
-from course import HOLES, STAGE_TEE_XY
-from scores import load_scores, save_scores, update_if_better
-from robot_motion import (
+from arm.simulation import setup_simulation
+from arm.controller import build_controllers, apply_control_step
+from robo_putt.course import HOLES, STAGE_TEE_XY
+from robo_putt.scores import load_scores, save_scores, update_if_better
+from robo_putt.motion import (
     compute_rest_pose, return_to_rest, move_to, solve_ik, interpolate_joints,
-    safe_move_to, move_base_to_stance, attach_putter, TRANSIT_HEIGHT, APPROACH_STEPS,
-    STANCE_DISTANCE, END_EFFECTOR_INDEX,
+    move_base_to_stance, attach_putter, TRANSIT_HEIGHT, APPROACH_STEPS,
+    END_EFFECTOR_INDEX,
 )
-from course_builder import hole_world_position, build_hole_course, teardown_course, spawn_ground_backdrop, spawn_scenery
-from ball import (
+from robo_putt.course_builder import (
+    hole_world_position, build_hole_course, teardown_course, spawn_ground_backdrop, spawn_scenery,
+)
+from robo_putt.ball import (
     spawn_ball, ball_speed, distance_xy, is_sunk, animate_ball_sink, power_to_speed, power_to_distance,
     power_color, STRIKE_HEIGHT,
 )
-from camera import CameraController
-from hud_window import HudWindow
+from robo_putt.camera import CameraController
+from robo_putt.hud_window import HudWindow
 
 BACKSWING_DISTANCE = 0.10       # meters behind the ball the arm draws back to
 FOLLOW_THROUGH_DISTANCE = 0.10  # meters past the ball the arm continues through to
@@ -230,8 +234,30 @@ def run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle,
     followPoint = [ballXY[0] + direction[0] * FOLLOW_THROUGH_DISTANCE,
                    ballXY[1] + direction[1] * FOLLOW_THROUGH_DISTANCE, STRIKE_HEIGHT]
 
-    safe_move_to(armId, numJoints, controllers, dt, backPoint[:2], STRIKE_HEIGHT, ikBias, camera)
-    backAngles = [p.getJointState(armId, i)[0] for i in range(numJoints)]  # where safe_move_to actually landed
+    # Straight to the backswing point, not via safe_move_to's usual lift/
+    # travel/descend -- two reasons. First, there's no collision risk to
+    # guard against here: attempt_hole disables all arm-ball collision for
+    # the whole hole, so nothing is actually protected by detouring above
+    # the ball first. Second, and more importantly, that detour requires
+    # reaching TRANSIT_HEIGHT at a position close to the base, which
+    # measurably is NOT reachable within joint 4's real limit at this
+    # stance -- forcing it produced the "unnatural posture, especially at
+    # the moment it strikes the ball" the swing used to have.
+    #
+    # seedPose=zeros (not the default current-angles continuity bias) is
+    # also deliberate: the rest pose the arm is holding right now and the
+    # backswing point sit in different regions of the arm's workspace, and
+    # biasing toward "stay near the current pose" pulled the solver into a
+    # badly wrong solution for this specific jump (confirmed by measuring
+    # actual end-effector error, not assumed) -- a neutral seed converges
+    # cleanly. This is the ONE solve in the whole swing that should skip
+    # continuity, precisely because it's the one crossing between regions;
+    # every solve after this (impact, follow-through) is a small move
+    # within the same region and correctly keeps chaining from the
+    # previous keyframe, below.
+    move_to(armId, numJoints, controllers, dt, backPoint, APPROACH_STEPS, ikBias, camera,
+            seedPose=[0.0] * numJoints)
+    backAngles = [p.getJointState(armId, i)[0] for i in range(numJoints)]  # where move_to actually landed
 
     # Pin every keyframe to the SAME orientation the arm naturally landed on
     # for the backswing pose. calculateInverseKinematics only constrains
@@ -378,17 +404,32 @@ def run_golf_round():
     hudWindow = HudWindow()
     camera.hud = hudWindow   # pumped every simulation step -- see camera.poll_and_apply
 
-    # Small forward lean (not a pure vertical target -- that sits right on
-    # a kinematic singularity, where IK's solution can become arbitrary/
-    # unstable), reaching well up rather than forward: this is the pose the
-    # arm holds whenever it isn't actively over the ball -- between shots,
-    # and the whole time it's walking to the next stance (move_base_to_stance
-    # holds restPose throughout that animation). The previous target
-    # (forward 0.6*STANCE_DISTANCE, up only 0.30) put the elbow out at a
-    # shallow diagonal reach, which is what read as the arm "pointing way
-    # outward" instead of a neutral standing posture.
+    # This is the pose the arm holds whenever it isn't actively over the
+    # ball -- between shots, and the whole time it's walking to the next
+    # stance (move_base_to_stance holds restPose throughout that
+    # animation) -- so its posture matters a lot for how "natural" the
+    # robot reads overall, not just at address.
+    #
+    # [0.38, 0, 0.22] isn't a stylistic choice -- it's the result of
+    # actually mapping out this arm's kinematics rather than guessing.
+    # Swept a grid of forward-reach/height targets and, for each,
+    # forward-kinematics-checked whether calculateInverseKinematics's own
+    # solution stayed within joint 4's real +-2.094 rad limit: reaching
+    # both HIGH and CLOSE to the base at the same time is a bad zone for
+    # this specific 7-DOF arm (needs joint 4 to bend to -2.3 to -2.7 rad,
+    # physically impossible), regardless of restPoses/seeding -- confirmed
+    # this wasn't a tuning artifact by testing many different seeds against
+    # the same target and getting the same violation every time. Two
+    # earlier rest-pose targets both sat in that bad zone (their forward
+    # reach was too small for their height) -- which is what "the arm's
+    # posture is weird/pointing outward" actually was: PyBullet silently
+    # returning a joint-limit-violating "solution" that solve_ik now also
+    # clamps, but clamping a solution that's already 0.5 rad over on one
+    # joint still looks visibly wrong. This target is a verified-valid
+    # point instead (no clamping actually engages here), moderately
+    # elevated without demanding an unreachable near-vertical reach.
     restPose, lowerLimits, upperLimits, jointRanges = compute_rest_pose(
-        armId, numJoints, target=[STANCE_DISTANCE * 0.25, 0, 0.55])
+        armId, numJoints, target=[0.38, 0, 0.22])
     ikBias = (restPose, lowerLimits, upperLimits, jointRanges)
     return_to_rest(armId, numJoints, controllers, dt, restPose, camera)
     attach_putter(armId)

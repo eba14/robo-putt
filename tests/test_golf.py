@@ -1,32 +1,33 @@
 """
 Unit tests for the Robo-Putt mini-golf mode.
 
-Run with:  python -m unittest test_golf -v
+Run with:  python -m unittest tests.test_golf -v   (from the repo root)
 
-scores.py and course.py are plain Python (no pybullet dependency), so
-those tests always run. golf_game.py imports pybullet at module level, so
-the physics-dependent tests are skipped automatically if pybullet isn't
-importable in the current environment (it needs the `robotsim` conda env
-on this machine -- pybullet has no Windows pip wheels for modern Python).
+robo_putt.scores and robo_putt.course are plain Python (no pybullet
+dependency), so those tests always run. robo_putt.game imports pybullet at
+module level, so the physics-dependent tests are skipped automatically if
+pybullet isn't importable in the current environment (it needs the
+`robotsim` conda env on this machine -- pybullet has no Windows pip wheels
+for modern Python).
 """
 import math
 import os
 import tempfile
 import unittest
 
-import course
-from course import HOLES, BALL_RADIUS, STAGE_TEE_XY, MIN_HOLE_DISTANCE
-import scores as scores_module
+from robo_putt import course
+from robo_putt.course import HOLES, BALL_RADIUS, STAGE_TEE_XY, MIN_HOLE_DISTANCE
+from robo_putt import scores as scores_module
 
 try:
     import pybullet as p
     import pybullet_data
-    import golf_game as gg
-    import ball as ball_module
-    import course_builder
-    import robot_motion
-    from arm_controller import build_controllers
-    from camera import CameraController
+    from robo_putt import game as gg
+    from robo_putt import ball as ball_module
+    from robo_putt import course_builder
+    from robo_putt import motion as robot_motion
+    from arm.controller import build_controllers
+    from robo_putt.camera import CameraController
     PYBULLET_AVAILABLE = True
 except ImportError:
     PYBULLET_AVAILABLE = False
@@ -38,10 +39,9 @@ if PYBULLET_AVAILABLE:
         this test suite instead of the real thing -- the real one opens an
         actual pygame window, which has no place popping up during
         `python -m unittest`. Implements the same interface (see
-        hud_window.py) so golf_game.py's functions run completely
+        robo_putt/hud_window.py) so robo_putt.game's functions run completely
         unmodified against it."""
         def set_header(self, *a, **k): pass
-        def clear_header(self): pass
         def set_prompt(self, *a, **k): pass
         def clear_prompt(self): pass
         def set_power(self, *a, **k): pass
@@ -199,7 +199,7 @@ class TestPowerToDistance(unittest.TestCase):
 @unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
 class TestPowerColor(unittest.TestCase):
     """ball.power_color -- the green/yellow/red power indicator, shared by
-    the 3D power line (golf_game.py) and the 2D power meter (hud_window.py)."""
+    the 3D power line (robo_putt/game.py) and the 2D power meter (robo_putt/hud_window.py)."""
 
     def test_returns_valid_rgb(self):
         for power in (0.0, 0.25, 0.5, 0.75, 1.0):
@@ -228,7 +228,7 @@ class TestHudWindow(unittest.TestCase):
         os.environ["SDL_VIDEODRIVER"] = "dummy"
 
     def setUp(self):
-        import hud_window
+        from robo_putt import hud_window
         self.hud_window = hud_window
         self.window = hud_window.HudWindow(width=320, height=200)
 
@@ -470,7 +470,7 @@ class TestPuttPhysics(unittest.TestCase):
         # glancing off a wall at an angle should retain a meaningful
         # fraction of its tangential (along-the-wall) motion, not stop
         # dead the instant it touches the wall.
-        from course_builder import spawn_wall
+        from robo_putt.course_builder import spawn_wall
         wallId = spawn_wall([1.0, 0, 0.05], [0.02, 1.0, 0.05], yawDeg=0, restitution=0.4)
         p.changeDynamics(wallId, -1, lateralFriction=0.4, restitution=0.4)
 
@@ -491,7 +491,7 @@ class TestPuttPhysics(unittest.TestCase):
                             msg=f"ball only slid to y={finalPos[1]:.3f} along the wall -- looks stuck, not glancing")
 
     def _head_on_rebound(self, incidentSpeed):
-        from course_builder import spawn_wall
+        from robo_putt.course_builder import spawn_wall
         wallId = spawn_wall([1.0, 0, 0.05], [0.02, 1.0, 0.05], yawDeg=0, restitution=0.4)
         p.changeDynamics(wallId, -1, lateralFriction=0.4, restitution=0.4)
         ballId = ball_module.spawn_ball((0.0, 0.0))
@@ -622,8 +622,7 @@ class TestArmContinuity(unittest.TestCase):
                              f"(jumps={[round(a - b, 3) for a, b in zip(seeded, farAngles)]})")
 
     def test_move_to_chains_stay_continuous_across_two_nearby_legs(self):
-        # The end-to-end version: two consecutive move_to calls (as
-        # safe_move_to does for its transit-then-descend legs) to nearby
+        # The end-to-end version: two consecutive move_to calls to nearby
         # points shouldn't produce a large jump in actual commanded joint
         # angles between them.
         robot_motion.move_to(self.armId, self.numJoints, self.controllers, self.dt,
@@ -638,6 +637,140 @@ class TestArmContinuity(unittest.TestCase):
         self.assertLess(maxJump, 0.5,
                          msg=f"a ~2cm move shouldn't require >0.5 rad on any single joint "
                              f"(jumps={[round(a - b, 3) for a, b in zip(midAngles, endAngles)]})")
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestPutterAttachment(unittest.TestCase):
+    """Regression coverage for the actual root cause behind 'the robot's
+    posture/movement looks unnatural, especially when it strikes the
+    ball': attach_putter used to create the putter head as a baseMass=0
+    body at the world origin, then rigidly constrain the (moving) arm to
+    it. That's an ill-posed constraint -- PyBullet has to inject force
+    into a zero-mass body to keep dragging it along -- and it showed up as
+    a large, PERMANENT torque disturbance fighting every subsequent arm
+    movement, not just a one-time glitch at creation. Confirmed directly:
+    measured actual joint tracking error before/after attaching, with the
+    exact same return_to_rest call on both sides."""
+
+    def setUp(self):
+        gg.time.sleep = lambda *_a, **_k: None
+        p.connect(p.DIRECT)
+        p.setAdditionalSearchPath(pybullet_data.getDataPath())
+        p.setGravity(0, 0, -9.8)
+        p.setTimeStep(1.0 / 240.0)
+        p.loadURDF("plane.urdf")
+        self.armId = p.loadURDF("kuka_iiwa/model.urdf", basePosition=[0, 0, robot_motion.BASE_HEIGHT],
+                                 useFixedBase=True)
+        self.numJoints = p.getNumJoints(self.armId)
+        for i in range(self.numJoints):
+            p.setJointMotorControl2(self.armId, i, p.VELOCITY_CONTROL, force=0)
+        self.controllers = build_controllers()
+        self.dt = 1.0 / 240.0
+        self.restPose, lo, hi, ranges = robot_motion.compute_rest_pose(
+            self.armId, self.numJoints, target=[0.38, 0, 0.22])
+        self.ikBias = (self.restPose, lo, hi, ranges)
+        self.camera = CameraController()
+
+    def tearDown(self):
+        p.disconnect()
+
+    def test_return_to_rest_still_converges_after_attaching_putter(self):
+        robot_motion.return_to_rest(self.armId, self.numJoints, self.controllers, self.dt, self.restPose,
+                                     self.camera)
+        robot_motion.attach_putter(self.armId)
+
+        # A second reposition + return-to-rest cycle, same as attempt_hole
+        # does between every stroke -- this is what actually exposed the
+        # bug: the FIRST return_to_rest (before the putter existed) always
+        # converged fine, only every one after attaching didn't.
+        robot_motion.move_base_to_stance(self.armId, self.numJoints, self.controllers, self.restPose,
+                                          (0.4, 0.0), (1.0, 0.0), self.dt, self.camera)
+        robot_motion.return_to_rest(self.armId, self.numJoints, self.controllers, self.dt, self.restPose,
+                                     self.camera)
+        actual = [p.getJointState(self.armId, j)[0] for j in range(self.numJoints)]
+        maxDiff = max(abs(a - b) for a, b in zip(self.restPose, actual))
+        self.assertLess(maxDiff, 0.05,
+                         msg=f"joints should converge back to restPose after the putter is attached, not just "
+                             f"before (diff={maxDiff:.3f}, actual={[round(a, 3) for a in actual]})")
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestSwingKeyframeAccuracy(unittest.TestCase):
+    """Regression coverage for the other half of the same root cause: even
+    with a correctly-behaving controller, the swing's keyframe solves need
+    to actually land the end effector where the swing thinks it is
+    (backswing/impact/follow-through), not just somewhere in the right
+    general direction. Checks real end-effector position against the
+    intended target for every hole's shot geometry, not just one."""
+
+    def setUp(self):
+        gg.time.sleep = lambda *_a, **_k: None
+        p.connect(p.DIRECT)
+        p.setAdditionalSearchPath(pybullet_data.getDataPath())
+        p.setGravity(0, 0, -9.8)
+        p.setTimeStep(1.0 / 240.0)
+        p.loadURDF("plane.urdf")
+        self.armId = p.loadURDF("kuka_iiwa/model.urdf", basePosition=[0, 0, robot_motion.BASE_HEIGHT],
+                                 useFixedBase=True)
+        self.numJoints = p.getNumJoints(self.armId)
+        for i in range(self.numJoints):
+            p.setJointMotorControl2(self.armId, i, p.VELOCITY_CONTROL, force=0)
+        self.controllers = build_controllers()
+        self.dt = 1.0 / 240.0
+        self.restPose, lo, hi, ranges = robot_motion.compute_rest_pose(
+            self.armId, self.numJoints, target=[0.38, 0, 0.22])
+        self.ikBias = (self.restPose, lo, hi, ranges)
+        self.camera = CameraController()
+        robot_motion.return_to_rest(self.armId, self.numJoints, self.controllers, self.dt, self.restPose,
+                                     self.camera)
+        robot_motion.attach_putter(self.armId)
+
+    def tearDown(self):
+        p.disconnect()
+
+    def test_swing_keyframes_reach_their_targets_for_every_hole(self):
+        MAX_ERROR = 0.10  # meters -- generous relative to the 0.02m ball, but this used to be
+                           # 0.3-0.65m before the fix, so anything under ~0.1 confirms it's fixed
+        for hole in HOLES:
+            teeXY = STAGE_TEE_XY
+            holeXY = course_builder.hole_world_position(hole, teeXY)
+            angle = math.atan2(holeXY[1] - teeXY[1], holeXY[0] - teeXY[0])
+            direction = (math.cos(angle), math.sin(angle))
+
+            robot_motion.return_to_rest(self.armId, self.numJoints, self.controllers, self.dt, self.restPose,
+                                         self.camera)
+            robot_motion.move_base_to_stance(self.armId, self.numJoints, self.controllers, self.restPose,
+                                              teeXY, direction, self.dt, self.camera)
+
+            backPoint = [teeXY[0] - direction[0] * 0.10, teeXY[1] - direction[1] * 0.10, ball_module.STRIKE_HEIGHT]
+            impactPoint = [teeXY[0], teeXY[1], ball_module.STRIKE_HEIGHT]
+            followPoint = [teeXY[0] + direction[0] * 0.10, teeXY[1] + direction[1] * 0.10,
+                           ball_module.STRIKE_HEIGHT]
+
+            robot_motion.move_to(self.armId, self.numJoints, self.controllers, self.dt, backPoint, 300,
+                                  self.ikBias, self.camera, seedPose=[0.0] * self.numJoints)
+            backAngles = [p.getJointState(self.armId, i)[0] for i in range(self.numJoints)]
+            eeBack = p.getLinkState(self.armId, robot_motion.END_EFFECTOR_INDEX)[0]
+            errBack = math.dist(backPoint, eeBack)
+
+            handOrientation = p.getLinkState(self.armId, robot_motion.END_EFFECTOR_INDEX,
+                                              computeForwardKinematics=True)[1]
+            impactAngles = robot_motion.solve_ik(self.armId, impactPoint, self.ikBias,
+                                                  targetOrientation=handOrientation, seedPose=backAngles)
+            followAngles = robot_motion.solve_ik(self.armId, followPoint, self.ikBias,
+                                                  targetOrientation=handOrientation, seedPose=impactAngles)
+            robot_motion.interpolate_joints(self.armId, self.numJoints, self.controllers, self.dt,
+                                             backAngles, impactAngles, 100, self.camera)
+            eeImpact = p.getLinkState(self.armId, robot_motion.END_EFFECTOR_INDEX)[0]
+            errImpact = math.dist(impactPoint, eeImpact)
+            robot_motion.interpolate_joints(self.armId, self.numJoints, self.controllers, self.dt,
+                                             impactAngles, followAngles, 75, self.camera)
+            eeFollow = p.getLinkState(self.armId, robot_motion.END_EFFECTOR_INDEX)[0]
+            errFollow = math.dist(followPoint, eeFollow)
+
+            for label, err in [("backswing", errBack), ("impact", errImpact), ("follow-through", errFollow)]:
+                self.assertLess(err, MAX_ERROR,
+                                 msg=f"{hole['name']}: {label} end-effector error {err:.3f}m exceeds {MAX_ERROR}m")
 
 
 @unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")

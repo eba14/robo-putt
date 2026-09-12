@@ -1,6 +1,6 @@
 import pybullet as p
-from pid_controller import PIDController
-from joint_gains import JOINT_GAINS
+from arm.pid import PIDController
+from arm.gains import JOINT_GAINS
 
 TORQUE_CONTROLLED_JOINTS = [0, 1, 2, 3, 4, 5]
 POSITION_CONTROLLED_JOINTS = [6]  # unstable under TORQUE_CONTROL at this inertia (see project notes)
@@ -10,7 +10,7 @@ JOINT6_POSITION_KD = 1.0
 
 
 def build_controllers():
-    """One PIDController per torque-controlled joint, gains from joint_gains.py."""
+    """One PIDController per torque-controlled joint, gains from arm/gains.py."""
     controllers = {}
     for i in TORQUE_CONTROLLED_JOINTS:
         gains = JOINT_GAINS[i]

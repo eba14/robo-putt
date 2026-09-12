@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "robotsim"
+version = "0.1.0"
+description = "KUKA iiwa PyBullet control sandbox, and Robo-Putt: a mini-golf game built on it"
+requires-python = ">=3.9"
+dependencies = [
+    "pybullet",
+    "matplotlib",
+    "pygame",
+    "numpy",
+    "pillow",
+]
+
+# Installed in editable mode (`pip install -e .`) so `arm` and `robo_putt`
+# are real importable packages regardless of which directory a script is
+# run from -- the alternative (sys.path hacks in every entry-point script)
+# is what this avoids. See README.md's Setup section.
+[tool.setuptools]
+packages = ["arm", "robo_putt"]

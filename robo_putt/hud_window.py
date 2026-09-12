@@ -44,6 +44,9 @@ which is where the player's focus naturally is while aiming/orbiting.
 refresh() calls pygame.event.pump() regardless, purely so Windows doesn't
 mark this second window "Not Responding" while it sits idle.
 """
+import os
+import sys
+
 import pygame
 
 BG_TOP = (18, 26, 20)
@@ -58,10 +61,65 @@ BAR_EMPTY = (46, 52, 42)
 WIDTH, HEIGHT = 560, 320
 
 
+def _position_beside_pybullet_window(width, height):
+    """Best-effort only: two separate OS windows (this one and PyBullet's)
+    otherwise both open wherever the window manager defaults to, which is
+    frequently stacked right on top of each other -- the player then has
+    to notice and drag one aside themselves every single launch. Windows-
+    only (via ctypes/user32, no new dependency): finds the PyBullet GUI
+    window by title and sets SDL_VIDEO_WINDOW_POS, read by pygame's
+    display.set_mode, to open immediately beside it instead. Silently does
+    nothing on any other OS, or if anything about this lookup fails or
+    finds no match (a screen too narrow to fit both side by side, a
+    pybullet window that hasn't finished creating yet, whatever) -- this
+    is a nice-to-have positioning hint, never worth failing the game over
+    if it doesn't pan out; worst case, the player drags a window once,
+    same as without this at all."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        EnumWindows = user32.EnumWindows
+        EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        found = {}
+
+        def callback(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length == 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if "Bullet Physics" in buf.value:
+                rect = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                found["rect"] = (rect.left, rect.top, rect.right, rect.bottom)
+                return False
+            return True
+
+        EnumWindows(EnumWindowsProc(callback), 0)
+        if "rect" not in found:
+            return
+        left, top, right, bottom = found["rect"]
+        screenWidth = user32.GetSystemMetrics(0)
+        x = right + 10
+        if x + width > screenWidth:
+            x = max(0, left - width - 10)   # not enough room to the right -- try the left side instead
+        y = top
+        os.environ["SDL_VIDEO_WINDOW_POS"] = f"{x},{y}"
+    except Exception:
+        pass
+
+
 class HudWindow:
     def __init__(self, width=WIDTH, height=HEIGHT):
         pygame.init()
         pygame.font.init()
+        _position_beside_pybullet_window(width, height)
         self.screen = pygame.display.set_mode((width, height))
         pygame.display.set_caption("Robo-Putt -- HUD")
         self.width, self.height = width, height
@@ -89,14 +147,11 @@ class HudWindow:
             pygame.draw.line(gradient, color, (0, y), (width, y))
         return gradient
 
-    # --- content setters: golf_game.py calls these whenever what should
+    # --- content setters: game.py calls these whenever what should
     # be shown changes; refresh() below just paints whatever is currently set.
 
     def set_header(self, holeName, difficulty, par, strokes, elapsed, bestStrokes, bestTime):
         self._header = (holeName, difficulty, par, strokes, elapsed, bestStrokes, bestTime)
-
-    def clear_header(self):
-        self._header = None
 
     def set_prompt(self, text):
         self._prompt = text
@@ -210,7 +265,7 @@ class HudWindow:
         return y + 96 + 14
 
     def _draw_power_meter(self, y):
-        from ball import power_color   # local import: keeps hud_window importable standalone for quick checks
+        from robo_putt.ball import power_color   # local import: keeps hud_window importable standalone for quick checks
         power, predictedDistance = self._power
         barX, barW, barH = 20, self.width - 40, 28
         pygame.draw.rect(self.screen, BAR_EMPTY, (barX, y, barW, barH), border_radius=8)

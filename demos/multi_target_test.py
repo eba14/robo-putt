@@ -1,6 +1,6 @@
 import pybullet as p
 import pybullet_data
-from arm_controller import build_controllers, apply_control_step
+from arm.controller import build_controllers, apply_control_step
 
 TEST_TARGETS = [
     [0.45, 0.0, 0.45],

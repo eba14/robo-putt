@@ -10,7 +10,7 @@ import os
 
 import pybullet as p
 
-from course import STAGE_TEE_XY, DEFAULT_LANE_HALF_WIDTH
+from robo_putt.course import STAGE_TEE_XY, DEFAULT_LANE_HALF_WIDTH
 
 MIN_OBSTACLE_GAP = 0.13   # meters -- guaranteed clear width on the open side of every obstacle
 

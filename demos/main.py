@@ -2,8 +2,8 @@ import pybullet as p
 import time
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401 (registers 3D projection)
-from arm_setup import setup_simulation
-from arm_controller import build_controllers, apply_control_step
+from arm.simulation import setup_simulation
+from arm.controller import build_controllers, apply_control_step
 
 armId = setup_simulation()
 endEffectorIndex = 6

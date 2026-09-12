@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 trajectory_plot.png
 scores.json
+*.egg-info/
+build/
+dist/
