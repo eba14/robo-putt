@@ -1,8 +1,9 @@
 """One-time asset generation: procedural grass textures for the ground
 backdrop and fairway lanes in Robo-Putt.
 
-Run once (`python generate_textures.py`) to (re)write assets/*.png -- these
-are committed as static files and loaded at runtime via p.loadTexture(),
+Run once (`python -m robo_putt.course.generate_textures` from the repo
+root) to (re)write assets/*.png -- these are committed as static files and
+loaded at runtime via p.loadTexture(),
 not regenerated on every game launch. No network/downloaded images: pure
 numpy noise, layered and blurred into a mottled grass look, which is
 enough to read as real turf instead of a flat, undifferentiated color or

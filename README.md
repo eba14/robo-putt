@@ -8,13 +8,17 @@ a 6-hole mini-golf game built on top of it.
 
 ```
 RobotSim/
-├── arm/            reusable KUKA iiwa control layer (sim setup, PID + gravity comp, gains)
-├── robo_putt/       the Robo-Putt game: swing/IK logic, course, ball physics, camera, HUD
-│   └── assets/      procedurally-generated grass textures (see generate_textures.py)
-├── demos/           standalone example scripts built on arm/ (pick-and-place, teleop, ...)
-├── tests/           the test suite
-├── play.py          entry point: `python play.py` launches Robo-Putt
-└── pyproject.toml   makes `arm` and `robo_putt` real installable packages (see Setup)
+├── arm/                reusable KUKA iiwa control layer (sim setup, PID + gravity comp, gains)
+├── robo_putt/           the Robo-Putt game: orchestration, swing/IK, ball physics, camera, HUD
+│   ├── course/           hole layout, course building, obstacle variety, the shared palette
+│   │   └── assets/        procedurally-generated grass textures + the favicon
+│   └── audio/            SFX/ambient (AudioManager) -- procedurally synthesized, not downloaded
+│       └── assets/        the generated .wav files
+├── demos/               standalone example scripts built on arm/ (pick-and-place, teleop, ...)
+├── tests/                the test suite
+├── play.py               entry point: `python play.py` launches Robo-Putt
+└── pyproject.toml        makes `arm` and `robo_putt` (+ its course/audio subpackages) real
+                           installable packages (see Setup)
 ```
 
 `arm/` has no knowledge of Robo-Putt; `robo_putt/` and `demos/` both depend on `arm/`,
@@ -93,6 +97,11 @@ letter choice risks silently colliding with one. The view re-centers on each new
 automatically but keeps whatever angle you last set, so it stops fighting you hole to
 hole.
 
+**Sound and help**: `M` mutes/unmutes (every sound is procedurally synthesized, not
+downloaded -- see `robo_putt/audio/generate.py`); `H` shows/hides a controls-reference
+screen in the HUD window, available at any point in the round, not just the opening
+title screen (a small "Press H for help" reminder stays on screen the rest of the time).
+
 ### Two windows, on purpose
 
 Every earlier version of the HUD drew its text as 3D debug text inside the PyBullet
@@ -141,12 +150,17 @@ Best total strokes/time and best-per-hole are saved to `robo_putt/scores.json`
 (gitignored -- it's local play data, not part of the project) after each completed
 round, and shown in the HUD once you've got a personal best to beat.
 
-Hole layout lives in [robo_putt/course.py](robo_putt/course.py) -- each entry is a
-`distance` and `angleDeg` from the shared tee spot (`STAGE_TEE_XY`), plus `radius` and
-`difficulty`. `obstacles` (optional) is a list of bank-shot walls, each with `at` (0-1
-fraction of the way to the hole), `lateralOffset` (how far off the lane centerline it's
-centered), and `length`; `course_builder.safe_obstacle_length()` clamps the length so a
-passable gap on the open side is always guaranteed, regardless of what's authored here.
+Hole layout lives in [robo_putt/course/layout.py](robo_putt/course/layout.py) -- each
+entry is a `distance` and `angleDeg` from the shared tee spot (`STAGE_TEE_XY`), plus
+`radius` and `difficulty`. `obstacles` (optional) is a list of hazards -- bank-shot
+walls, circular islands, sand (raises rolling friction, never blocks), gently-tilted
+ramps, and a continuously-rotating windmill -- see the shape reference in
+[robo_putt/course/layout.py](robo_putt/course/layout.py)'s own comments. Every shape is
+clamped by a matching `safe_*` function in
+[robo_putt/course/hazards.py](robo_putt/course/hazards.py) so a passable gap is always
+guaranteed, regardless of what's authored here. Two holes (Island Green, The Gauntlet)
+are marked `"elevated"`, which spawns a water-colored patch around them instead of grass
+-- purely cosmetic, the lane/collision geometry is identical to every other hole.
 Because the robot's base relocates for every single shot, hole distance/angle can be
 anything -- there's no shared "reachable region" to worry about (that stance geometry is
 itself tuned and verified -- see `robo_putt/motion.py`'s `STANCE_DISTANCE` comment for
@@ -161,26 +175,39 @@ The game is split by responsibility rather than one large file (all within
 
 - [robo_putt/game.py](robo_putt/game.py) -- orchestration: input phases, the swing
   sequence, the top-level game loop. Start here.
-- [robo_putt/motion.py](robo_putt/motion.py) -- IK solving, joint-space motion, and the
-  base-repositioning stance mechanic.
-- [robo_putt/course_builder.py](robo_putt/course_builder.py) -- spawns/tears down one
-  hole's course at a time, plus the static ground backdrop and scenery. Fairway/rough
-  surfaces are textured (see [robo_putt/generate_textures.py](robo_putt/generate_textures.py)
-  -- run it once to regenerate `robo_putt/assets/*.png`, procedurally, no downloaded
-  images) rather than flat colors: a flat-colored plane still let PyBullet's default
-  checkerboard ground show through at the horizon, since `changeVisualShape`'s color
-  only tints a plane's existing texture rather than replacing it.
-- [robo_putt/ball.py](robo_putt/ball.py) -- ball physics, sink detection/animation, and
-  the deterministic power-to-launch-speed mapping (`MIN_PUTT_SPEED`/`MAX_PUTT_SPEED`,
-  calibrated against the ball's friction settings -- see `tests/test_golf.py`'s
-  `TestPuttPhysics`).
+- [robo_putt/motion.py](robo_putt/motion.py) -- IK solving, joint-space motion, the
+  base-repositioning stance mechanic, and `paint_arm` (recolors the stock KUKA sample
+  materials to a white/orange/navy scheme, before the arm ever moves).
+- `robo_putt/course/` -- everything about the course itself:
+  [layout.py](robo_putt/course/layout.py) (hole data),
+  [builder.py](robo_putt/course/builder.py) (spawns/tears down one hole's course, plus
+  the static ground backdrop/scenery/water-surround),
+  [hazards.py](robo_putt/course/hazards.py) (obstacle-shape spawning + their `safe_*`
+  passability clamps), [palette.py](robo_putt/course/palette.py) (the shared color
+  palette every wall/prop/hazard draws from), and
+  [generate_textures.py](robo_putt/course/generate_textures.py) (procedural grass
+  textures -- run `python -m robo_putt.course.generate_textures` to regenerate
+  `course/assets/*.png`; no downloaded images, and textures rather than flat colors
+  because a flat-colored plane still let PyBullet's default checkerboard ground show
+  through, since `changeVisualShape`'s color only tints a plane's existing texture
+  rather than replacing it).
+- `robo_putt/audio/` -- [manager.py](robo_putt/audio/manager.py) (`AudioManager`, wraps
+  `pygame.mixer`) and [generate.py](robo_putt/audio/generate.py) (procedurally
+  synthesizes every SFX/ambient clip -- run `python -m robo_putt.audio.generate` to
+  regenerate `audio/assets/*.wav`; no downloaded/licensed audio).
+- [robo_putt/ball.py](robo_putt/ball.py) -- ball physics, sink/out-of-bounds detection,
+  sink animation, and the deterministic power-to-launch-speed mapping
+  (`MIN_PUTT_SPEED`/`MAX_PUTT_SPEED`, calibrated against the ball's friction settings --
+  see `tests/test_golf.py`'s `TestPuttPhysics`).
+- [robo_putt/fx.py](robo_putt/fx.py) -- impact/bank/sink visual "juice" (spark bursts,
+  the ball's motion trail) built on PyBullet's own auto-expiring debug lines.
 - [robo_putt/camera.py](robo_putt/camera.py) -- the `CameraController`: native mouse
-  orbit/zoom in the PyBullet window, plus the `-`/`=` keyboard zoom backup.
+  orbit/zoom in the PyBullet window, the `-`/`=` zoom and `M`/`H` mute/help keyboard
+  backups, and the brief camera shake on impact.
 - [robo_putt/hud_window.py](robo_putt/hud_window.py) -- the separate 2D HUD window
-  (strokes/timer/hole/par/best, the power meter, prompts, title screens) -- see "Two
-  windows, on purpose" above.
-- [robo_putt/scores.py](robo_putt/scores.py) / [robo_putt/course.py](robo_putt/course.py)
-  -- persistence and hole-layout data (unchanged by the above).
+  (strokes/timer/hole/par/best, the power meter, prompts, title screens, the help
+  overlay) -- see "Two windows, on purpose" above.
+- [robo_putt/scores.py](robo_putt/scores.py) -- persistence (unchanged by the above).
 - [arm/simulation.py](arm/simulation.py) / [arm/controller.py](arm/controller.py) /
   [arm/pid.py](arm/pid.py) / [arm/gains.py](arm/gains.py) -- the reusable KUKA arm
   layer: PyBullet connection/scene setup, and PID + gravity-compensation joint control.

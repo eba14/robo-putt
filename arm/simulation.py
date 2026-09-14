@@ -2,7 +2,7 @@ import pybullet as p
 import pybullet_data
 
 def setup_simulation(includeTable=True, backgroundColor=(0.85, 0.88, 0.92), groundColor=None,
-                      extraConnectOptions="", spawnPedestal=True):
+                      extraConnectOptions="", spawnPedestal=True, showGrid=True):
     br, bg, bb = backgroundColor
     p.connect(
         p.GUI,
@@ -31,16 +31,22 @@ def setup_simulation(includeTable=True, backgroundColor=(0.85, 0.88, 0.92), grou
         p.changeVisualShape(planeId, -1, rgbaColor=[gr, gg, gbCol, 1])
 
     # Floor grid markers -- a simple 1m x 1m reference grid drawn on the
-    # ground plane, purely visual, helps gauge scale/distance in screenshots.
-    gridExtent = 1.0
-    gridStep = 0.25
-    steps = int(gridExtent / gridStep)
-    for i in range(-steps, steps + 1):
-        coord = i * gridStep
-        p.addUserDebugLine([coord, -gridExtent, 0.001], [coord, gridExtent, 0.001],
-                            lineColorRGB=[0.6, 0.6, 0.6], lineWidth=1, lifeTime=0)
-        p.addUserDebugLine([-gridExtent, coord, 0.001], [gridExtent, coord, 0.001],
-                            lineColorRGB=[0.6, 0.6, 0.6], lineWidth=1, lifeTime=0)
+    # ground plane, purely visual, helps gauge scale/distance in
+    # screenshots for the raw arm demos. showGrid=False (Robo-Putt's own
+    # setup_simulation call) skips this -- it has its own real ground/lane
+    # geometry to judge scale against, and this debug grid sitting right at
+    # the world origin (near the shared tee spot) just showed through as an
+    # unexplained white grid at the start of every hole.
+    if showGrid:
+        gridExtent = 1.0
+        gridStep = 0.25
+        steps = int(gridExtent / gridStep)
+        for i in range(-steps, steps + 1):
+            coord = i * gridStep
+            p.addUserDebugLine([coord, -gridExtent, 0.001], [coord, gridExtent, 0.001],
+                                lineColorRGB=[0.6, 0.6, 0.6], lineWidth=1, lifeTime=0)
+            p.addUserDebugLine([-gridExtent, coord, 0.001], [gridExtent, coord, 0.001],
+                                lineColorRGB=[0.6, 0.6, 0.6], lineWidth=1, lifeTime=0)
 
     # Small static pedestal under the arm's base, purely visual -- a short
     # dark cylinder the arm appears to be "mounted" on, mass=0 so it's fixed

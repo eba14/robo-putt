@@ -286,6 +286,35 @@ def move_base_to_stance(armId, numJoints, controllers, restPose, ballXY, directi
         camera.poll_and_apply(dt)
 
 
+def paint_arm(armId, numJoints):
+    """Recolors the arm from pybullet_data's stock KUKA-iiwa sample
+    materials (a light blue/orange split, confirmed by inspecting
+    getVisualShapeData directly -- not the gray industrial-arm look it's
+    easy to assume from the name) to a white-shell / orange-joint /
+    dark-navy-trim scheme instead -- closer to a real consumer/collaborative
+    arm's look, and to this project's own reference concept art. Purely
+    cosmetic: changeVisualShape never touches collision geometry, so this
+    has zero effect on reach/IK/physics."""
+    NAVY = [0.14, 0.16, 0.21, 1]
+    WHITE = [0.93, 0.94, 0.96, 1]
+    ORANGE = [1.0, 0.45, 0.08, 1]
+    p.changeVisualShape(armId, -1, rgbaColor=NAVY)
+    # The stock model already alternates joint colors at indices 2 and 5
+    # (its own orange bands) -- keeping accents at the same joints, just
+    # swapping the rest from light blue to white, preserves the model's
+    # existing proportions/banding instead of fighting them.
+    accentLinks = {2, 5}
+    trimLinks = {numJoints - 1}
+    for link in range(numJoints):
+        if link in accentLinks:
+            color = ORANGE
+        elif link in trimLinks:
+            color = NAVY
+        else:
+            color = WHITE
+        p.changeVisualShape(armId, link, rgbaColor=color)
+
+
 def attach_putter(armId):
     """A cosmetic putter head fixed to the end effector -- no collision
     shape, so it can't itself interfere with the ball; the ball's motion
@@ -318,9 +347,17 @@ def attach_putter(armId):
     rendering issue or a tuning issue, an ill-posed constraint quietly
     fighting the controller on every move since the moment it was
     created."""
+    # halfExtents enlarged from an original [0.014, 0.05, 0.02]: measured
+    # directly (a headless script comparing this body's actual position to
+    # the ball's at the real impact keyframe, across all holes) that the
+    # centroid-to-centroid error is already under the ball's own radius --
+    # numerically it was already "touching" -- but the original head was
+    # thin enough that a few mm of that margin read as a near-miss rather
+    # than a clear strike. A visibly bigger, more forgiving clubface (not a
+    # smaller position error, which wasn't the actual problem) is the fix.
     eeState = p.getLinkState(armId, END_EFFECTOR_INDEX, computeForwardKinematics=True)
     eePos, eeOrn = eeState[0], eeState[1]
-    headVisual = p.createVisualShape(p.GEOM_BOX, halfExtents=[0.014, 0.05, 0.02], rgbaColor=[0.72, 0.74, 0.78, 1])
+    headVisual = p.createVisualShape(p.GEOM_BOX, halfExtents=[0.02, 0.06, 0.025], rgbaColor=[0.72, 0.74, 0.78, 1])
     headId = p.createMultiBody(baseMass=0.02, baseCollisionShapeIndex=-1, baseVisualShapeIndex=headVisual,
                                 basePosition=eePos, baseOrientation=eeOrn)
     p.createConstraint(

@@ -133,8 +133,8 @@ def spawn_ball(position):
     # introduce any unwanted ground-bounce/jitter during normal rolling --
     # restitution only ever engages on an actual separation event (a wall
     # hit), never during continuous ground contact.
-    p.changeDynamics(ballId, -1, lateralFriction=0.3, rollingFriction=0.001, restitution=0.7,
-                      linearDamping=0.12, activationState=p.ACTIVATION_STATE_DISABLE_SLEEPING)
+    p.changeDynamics(ballId, -1, lateralFriction=0.3, rollingFriction=_NORMAL_ROLLING_FRICTION, restitution=0.7,
+                      linearDamping=_NORMAL_LINEAR_DAMPING, activationState=p.ACTIVATION_STATE_DISABLE_SLEEPING)
     return ballId
 
 
@@ -145,6 +145,27 @@ def ball_speed(ballId):
 
 def distance_xy(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def is_out_of_bounds(ballXY, teeXY, holeXY, laneHalfWidth, rearMargin=0.4, endMargin=0.4, sideMargin=0.25):
+    """True once the ball's center leaves the lane's rectangle (measured
+    in the tee-hole line's own rotated frame) by more than a small margin
+    on any side. The perimeter walls (course.builder.build_hole_course)
+    already physically prevent every side except one: the tee end is
+    deliberately left open (that's where the robot approaches from), and
+    aim_phase allows a full 360 degrees of aim (see its own comment on
+    why) -- so a shot aimed badly enough (e.g. straight back through the
+    tee) has nothing to stop it and would otherwise roll off into open
+    terrain forever. This is that backstop, not a routine boundary a
+    normal shot should ever come close to."""
+    dx, dy = holeXY[0] - teeXY[0], holeXY[1] - teeXY[1]
+    laneLength = math.hypot(dx, dy)
+    forward = (dx / laneLength, dy / laneLength)
+    perp = (-forward[1], forward[0])
+    relX, relY = ballXY[0] - teeXY[0], ballXY[1] - teeXY[1]
+    along = relX * forward[0] + relY * forward[1]
+    across = relX * perp[0] + relY * perp[1]
+    return along < -rearMargin or along > laneLength + endMargin or abs(across) > laneHalfWidth + sideMargin
 
 
 def is_sunk(ballPos, holeXY, holeRadius, speed, speedLimit=1.5):
@@ -159,6 +180,30 @@ def is_sunk(ballPos, holeXY, holeRadius, speed, speedLimit=1.5):
     as a lucky make -- that's what keeps power/touch meaningful rather than
     making every dead-straight full-power shot an automatic sink."""
     return distance_xy(ballPos, holeXY) < holeRadius and speed < speedLimit
+
+
+# The normal values spawn_ball sets -- apply_sand_effect restores exactly
+# these on exit, so a sand patch never leaves the ball permanently altered.
+_NORMAL_ROLLING_FRICTION = 0.001
+_NORMAL_LINEAR_DAMPING = 0.12
+_SAND_ROLLING_FRICTION = 0.15
+_SAND_LINEAR_DAMPING = 0.6
+
+
+def apply_sand_effect(ballId, ballXY, hazardZones, wasInSand):
+    """Edge-triggered, same pattern as game.py's wall-bank sound trigger:
+    raises rolling friction/damping the step the ball's center enters any
+    sand zone, restores spawn_ball's normal values the step it leaves.
+    Only calls changeDynamics on the actual transition, not every step
+    it's inside/outside one. Returns the new inSand bool for the caller to
+    pass back in next step."""
+    isInSand = any(distance_xy(ballXY, zone["center"]) < zone["radius"]
+                    for zone in hazardZones if zone["kind"] == "sand")
+    if isInSand and not wasInSand:
+        p.changeDynamics(ballId, -1, rollingFriction=_SAND_ROLLING_FRICTION, linearDamping=_SAND_LINEAR_DAMPING)
+    elif wasInSand and not isInSand:
+        p.changeDynamics(ballId, -1, rollingFriction=_NORMAL_ROLLING_FRICTION, linearDamping=_NORMAL_LINEAR_DAMPING)
+    return isInSand
 
 
 def animate_ball_sink(ballId, holeXY, dt, steps=40):

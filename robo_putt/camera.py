@@ -39,6 +39,7 @@ queue every step via self.hud (see hud_window.HudWindow.pump) so it stays
 responsive through long swing/walk animations between actual content
 updates.
 """
+import random
 import time
 
 import pybullet as p
@@ -52,6 +53,9 @@ DISTANCE_MAX = 9.0    # comfortably fits the longest hole (~5.2m -> ~6.8m auto-f
 
 _KEY_ZOOM_IN = ord('-')
 _KEY_ZOOM_OUT = ord('=')
+_KEY_MUTE = ord('m')   # not a gameplay key, and not one of PyBullet's own
+                       # hardcoded debug letters (w/a/j/k/l/g -- see above)
+_KEY_HELP = ord('h')   # same reasoning -- free, not a gameplay key or a pybullet debug letter
 
 
 class CameraController:
@@ -67,6 +71,14 @@ class CameraController:
         # CameraController() -- including the whole test suite -- doesn't
         # need to know this exists.
         self.hud = None
+        # Set by game.py to an audio.AudioManager instance, if any -- the
+        # mute key below is polled here (alongside zoom) rather than in
+        # game.py's per-phase loops, so it works identically no matter
+        # which loop happens to be running when the player presses it.
+        self.audio = None
+        self._shakeStepsLeft = 0
+        self._shakeStepsTotal = 0
+        self._shakeMagnitude = 0.0
 
     def frame(self, target, distance, yaw=DEFAULT_YAW, pitch=DEFAULT_PITCH):
         """Point the camera at an explicit target/distance right now -- the
@@ -86,6 +98,32 @@ class CameraController:
         instead of reading as "a robot playing a course" at a comfortable
         scale."""
         self.frame([target[0], target[1], 0.02], max(1.4, laneLength * 1.6))
+
+    def shake(self, magnitude=0.03, steps=10):
+        """A short, decaying jitter for an impactful moment (a putt strike,
+        a wall bank, a sink) -- self-contained and bounded: after `steps`
+        calls to poll_and_apply consume it, the camera goes back to being
+        touched only at explicit framing moments, same as the rest of this
+        module's stated invariant. Doesn't touch self.target -- only the
+        ephemeral resetDebugVisualizerCamera call each step -- so there's
+        no drift to undo once it ends."""
+        self._shakeStepsLeft = steps
+        self._shakeStepsTotal = steps
+        self._shakeMagnitude = magnitude
+
+    def _apply_shake(self):
+        if self._shakeStepsLeft <= 0:
+            return
+        try:
+            camInfo = p.getDebugVisualizerCamera()
+        except p.error:
+            self._shakeStepsLeft = 0   # no real viewer (e.g. DIRECT mode) -- nothing to shake
+            return
+        distance, yaw, pitch, target = camInfo[10], camInfo[8], camInfo[9], camInfo[11]
+        falloff = self._shakeStepsLeft / self._shakeStepsTotal   # decays linearly to 0
+        jittered = [target[i] + random.uniform(-1, 1) * self._shakeMagnitude * falloff for i in range(3)]
+        p.resetDebugVisualizerCamera(distance, yaw, pitch, jittered)
+        self._shakeStepsLeft -= 1
 
     def handle_zoom_keys(self, keys, dt):
         """The one remaining keyboard control. Reads PyBullet's own current
@@ -109,15 +147,51 @@ class CameraController:
         distance = max(DISTANCE_MIN, min(DISTANCE_MAX, distance))
         p.resetDebugVisualizerCamera(distance, yaw, pitch, target)
 
+    def handle_mute_key(self, keys):
+        """'M' toggles audio.AudioManager.toggle_mute(), if one is
+        attached. Edge-triggered (KEY_WAS_TRIGGERED, not KEY_IS_DOWN) so
+        holding the key doesn't rapidly flicker mute state on and off.
+        toggle_mute() returns the new state, which is shown as a brief HUD
+        toast (see hud_window.HudWindow.show_toast) -- without this there
+        was no feedback at all for whether the key press actually did
+        anything, short of noticing sound stopped days later."""
+        if self.audio is None:
+            return
+        if keys.get(_KEY_MUTE, 0) & p.KEY_WAS_TRIGGERED:
+            muted = self.audio.toggle_mute()
+            if self.hud is not None:
+                self.hud.show_toast("Sound: muted" if muted else "Sound: on")
+
+    def handle_help_key(self, keys):
+        """'H' toggles the HUD's controls-reference overlay, if a hud is
+        attached -- available at any point in the round (aiming, mid-
+        swing, between holes), not just the opening title screen, since
+        every loop in this game already funnels through poll_and_apply."""
+        if self.hud is None:
+            return
+        if keys.get(_KEY_HELP, 0) & p.KEY_WAS_TRIGGERED:
+            self.hud.toggle_help()
+
     def poll_and_apply(self, dt):
         """Advance the simulation by one step and return this step's key
         events, for the aim/power input loops to read their own controls
-        (Left/Right/Up/Down/Enter) from. Applies zoom-key input if any is
-        held; otherwise touches nothing about the camera."""
+        (Left/Right/Up/Down/Enter) from. Applies zoom-key and mute-key
+        input if any is pressed; otherwise touches nothing about the
+        camera or audio."""
         keys = p.getKeyboardEvents()
         self.handle_zoom_keys(keys, dt)
+        self.handle_mute_key(keys)
+        self.handle_help_key(keys)
+        self._apply_shake()
         if self.hud is not None:
-            self.hud.pump()
+            # A full redraw every step, not just an event-queue pump --
+            # confirmed cheap (see hud_window's module docstring: "240 full
+            # redraws in ~50ms") and it's what lets any time-based animation
+            # inside hud_window.py (banner pop-in, meter easing, the logo's
+            # idle breathe) actually play out smoothly everywhere, with no
+            # changes needed to any of this game's individual loops -- they
+            # already all funnel through poll_and_apply.
+            self.hud.refresh()
         p.stepSimulation()
         time.sleep(dt)
         return keys

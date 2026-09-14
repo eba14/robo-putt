@@ -44,8 +44,10 @@ which is where the player's focus naturally is while aiming/orbiting.
 refresh() calls pygame.event.pump() regardless, purely so Windows doesn't
 mark this second window "Not Responding" while it sits idle.
 """
+import math
 import os
 import sys
+import time
 
 import pygame
 
@@ -59,6 +61,44 @@ ACCENT = (255, 220, 90)
 BAR_EMPTY = (46, 52, 42)
 
 WIDTH, HEIGHT = 560, 320
+
+# 'H' (see camera.CameraController.handle_help_key) toggles this list as an
+# overlay -- kept as data here so adding/renaming a control is a one-line
+# change, not a redraw-logic change (see _draw_help_overlay).
+_HELP_LINES = [
+    ("CONTROLS", "header"),
+    ("Aim: Left/Right, Enter/Space to confirm", "small"),
+    ("Power: Up/Down, Enter/Space to putt", "small"),
+    ("Camera: Alt/Ctrl + drag to orbit, scroll to zoom (or -/=)", "small"),
+    ("Sound: M to mute/unmute", "small"),
+    ("Help: H to toggle this panel", "small"),
+]
+
+_POP_DURATION = 0.25   # seconds a banner/title/header pop-in takes before settling
+
+
+def _ease_out_back(t):
+    """Standard "ease out back" curve: 0 at t=0, overshoots past 1 around
+    t~0.7-0.9, settles to exactly 1 at t=1 -- what gives a pop-in its
+    slight bounce instead of a flat linear grow."""
+    c1 = 1.70158
+    c3 = c1 + 1
+    t -= 1
+    return 1 + c3 * t ** 3 + c1 * t ** 2
+
+
+def _pop_scale(animStart, duration=_POP_DURATION, startScale=0.7):
+    """1.0 (a full no-op) once `duration` has elapsed since animStart, or
+    if animStart is None -- callers skip the smoothscale transform
+    entirely in that case, so steady-state rendering cost is unchanged
+    from before any of this animation existed."""
+    if animStart is None:
+        return 1.0
+    elapsed = time.time() - animStart
+    if elapsed >= duration:
+        return 1.0
+    t = elapsed / duration
+    return startScale + (1.0 - startScale) * _ease_out_back(t)
 
 
 def _position_beside_pybullet_window(width, height):
@@ -135,6 +175,19 @@ class HudWindow:
         self._banner = None      # (text, color)
         self._titleLines = None  # list[(text, fontKind, color)] for start/hole-intro screens
 
+        # Animation state: each *AnimStart is a time.time() timestamp set
+        # the moment its content actually changed, read back by _pop_scale
+        # every refresh() to ease that element in rather than snapping it
+        # straight to full size. None means "not currently animating" (no
+        # content, or the animation already finished) -- _pop_scale treats
+        # that as a flat 1.0x no-op.
+        self._bannerAnimStart = None
+        self._titleAnimStart = None
+        self._headerAnimStart = None
+        self._displayedPower = 0.0   # eased toward self._power[0] each frame -- see _draw_power_meter
+        self._helpVisible = False    # toggled by 'H' -- see toggle_help() and _draw_help_overlay()
+        self._toast = None           # (text, expiry time.time()) or None -- see show_toast()
+
     @staticmethod
     def _make_vertical_gradient(width, height, top, bottom):
         """Pre-rendered once at construction (not every frame) -- a
@@ -151,6 +204,8 @@ class HudWindow:
     # be shown changes; refresh() below just paints whatever is currently set.
 
     def set_header(self, holeName, difficulty, par, strokes, elapsed, bestStrokes, bestTime):
+        if self._header is None or strokes != self._header[3]:
+            self._headerAnimStart = time.time()   # a new stroke -- pop the counter
         self._header = (holeName, difficulty, par, strokes, elapsed, bestStrokes, bestTime)
 
     def set_prompt(self, text):
@@ -164,35 +219,77 @@ class HudWindow:
 
     def clear_power(self):
         self._power = None
+        self._displayedPower = 0.0
 
     def show_banner(self, text, color=FG):
         self._banner = (text, color)
+        self._bannerAnimStart = time.time()
 
     def clear_banner(self):
         self._banner = None
+        self._bannerAnimStart = None
 
     def show_title(self, lines):
         """lines: list of (text, fontKind, color) tuples, fontKind one of
         'title'/'header'/'body'/'small'. Pass None to clear it (returns to
         showing the header/prompt/power state instead)."""
         self._titleLines = lines
+        if lines is not None:
+            self._titleAnimStart = time.time()
+
+    def toggle_help(self):
+        """'H' (see camera.CameraController.handle_help_key) -- a controls
+        reference available at any point in the round, not just the
+        opening title screen. Replaces whatever refresh() would otherwise
+        draw while it's up (see refresh()) -- it doesn't pause or interfere
+        with the aim/power loops still reading their own keys underneath;
+        it only changes what this separate HUD window shows for as long as
+        it's toggled on."""
+        self._helpVisible = not self._helpVisible
+
+    def show_toast(self, text, duration=1.6):
+        """A brief, small confirmation message (currently just mute/unmute)
+        -- distinct from show_banner's big centered SUNK!/Gave up text,
+        and from show_title's full-screen cards. Drawn in a corner, in
+        every state including title/help screens (see refresh()), so a
+        key press always gets *some* visible acknowledgment regardless of
+        what else is on screen -- auto-clears on its own after `duration`
+        seconds, no clear_toast() needed."""
+        self._toast = (text, time.time() + duration)
 
     # --- drawing ---
 
     def pump(self):
-        """Drain this window's event queue without a full redraw -- call
-        this every simulation step (see camera.py's hud hook) so Windows
-        never sees it go quiet for the several seconds a swing/walk
-        animation can take between actual content changes."""
+        """Drain this window's event queue without a full redraw. refresh()
+        below always calls this first; kept as its own method for the rare
+        caller (mostly tests) that wants the event-queue flush without
+        paying for a redraw at all."""
         pygame.event.pump()
 
     def refresh(self):
-        """Full redraw -- call this whenever content actually changed
-        (aim/power updates, a new hole, strokes incrementing, a banner)."""
+        """Full redraw. camera.py's poll_and_apply calls this every single
+        simulation step now (not just when content changes) -- confirmed
+        cheap enough for that (see this module's docstring: "240 full
+        redraws in ~50ms"), and it's what lets the pop-in/breathe/easing
+        animation above actually play out smoothly without needing any
+        extra calls threaded through game.py's individual loops."""
         self.pump()
         self.screen.blit(self._bgGradient, (0, 0))
-        if self._titleLines:
-            self._draw_logo(self.width // 2, 34, scale=1.3)
+        if self._helpVisible:
+            # Replaces whatever would otherwise be shown, full stop -- an
+            # earlier version drew this as a translucent layer ON TOP of
+            # the header/prompt/power text, which just piled two sets of
+            # text on top of each other instead of reading as a clean
+            # reference screen. This is simpler and unambiguous: while
+            # help is up, it's the only thing on screen.
+            self._draw_help_overlay()
+        elif self._titleLines:
+            # A slow, small idle "breathe" on the title-screen logo only
+            # (not the small in-game header one -- see _draw_header) --
+            # purely decorative, near-zero cost either way since it's a
+            # handful of primitive draws regardless of scale.
+            breathe = 1.0 + 0.04 * math.sin(time.time() * (2 * math.pi / 2.2))
+            self._draw_logo(self.width // 2, 34, scale=1.3 * breathe)
             self._draw_title_lines()
         else:
             y = 18
@@ -203,11 +300,46 @@ class HudWindow:
             if self._power:
                 self._draw_power_meter(y + 6)
             if self._banner:
-                text, color = self._banner
-                surf = self._fontTitle.render(text, True, color)
-                rect = surf.get_rect(center=(self.width // 2, self.height - 60))
-                self.screen.blit(surf, rect)
+                self._draw_banner()
+            self._draw_help_hint()
+        self._draw_toast()
         pygame.display.flip()
+
+    def _draw_help_hint(self):
+        """A small, constant reminder in the corner that a controls
+        reference exists -- otherwise the only place 'H' is ever mentioned
+        is the opening title screen, which is easy to forget mid-round."""
+        surf = self._fontSmall.render("Press H for help", True, DIM)
+        rect = surf.get_rect(bottomright=(self.width - 14, self.height - 10))
+        self.screen.blit(surf, rect)
+
+    def _draw_toast(self):
+        """Bottom-LEFT corner, deliberately mirroring (not sharing) the
+        help hint's bottom-right spot, and drawn regardless of
+        title/help/normal state -- every other piece of content in this
+        module lives in the top half, is horizontally centered, or sits in
+        the bottom-right, so this corner is never fought over. Self-clears
+        once its expiry passes; no explicit clear call needed."""
+        if self._toast is None:
+            return
+        text, expiry = self._toast
+        if time.time() >= expiry:
+            self._toast = None
+            return
+        surf = self._fontBody.render(text, True, ACCENT)
+        rect = surf.get_rect(bottomleft=(14, self.height - 10))
+        self.screen.blit(surf, rect)
+
+    def _scaled_blit(self, surf, rect_kwargs, scale):
+        """Renders `surf` at `scale` (a pop-in transform) if scale != 1.0,
+        anchored per rect_kwargs (e.g. center=(...) or midleft=(...)) --
+        shared by every pop-animated draw call below so each one doesn't
+        repeat the same smoothscale/get_rect dance."""
+        if scale != 1.0:
+            w, h = surf.get_size()
+            surf = pygame.transform.smoothscale(surf, (max(1, int(w * scale)), max(1, int(h * scale))))
+        rect = surf.get_rect(**rect_kwargs)
+        self.screen.blit(surf, rect)
 
     def _font_for(self, kind):
         return {"title": self._fontTitle, "header": self._fontHeader,
@@ -233,45 +365,107 @@ class HudWindow:
                           (ballCenter[0], ballCenter[1] + ballRadius + int(6 * scale)), max(1, int(2 * scale)))
 
     def _draw_title_lines(self):
+        scale = _pop_scale(self._titleAnimStart)
         lineHeights = [self._font_for(kind).get_height() + 8 for _, kind, _ in self._titleLines]
         y = self.height // 2 - sum(lineHeights) // 2 + 20
         for (text, kind, color), lineHeight in zip(self._titleLines, lineHeights):
             font = self._font_for(kind)
             surf = font.render(text, True, color)
-            rect = surf.get_rect(center=(self.width // 2, y + lineHeight // 2))
-            self.screen.blit(surf, rect)
+            self._scaled_blit(surf, {"center": (self.width // 2, y + lineHeight // 2)}, scale)
             y += lineHeight
+
+    def _draw_banner(self):
+        text, color = self._banner
+        surf = self._fontTitle.render(text, True, color)
+        scale = _pop_scale(self._bannerAnimStart)
+        self._scaled_blit(surf, {"center": (self.width // 2, self.height - 60)}, scale)
+
+    def _draw_help_overlay(self):
+        """The controls-reference screen -- refresh() only calls this
+        instead of the header/prompt/power/banner/title block, never
+        alongside it, so there's never two sets of text sharing the same
+        pixels. A plain opaque panel, not translucent: nothing needs to
+        show through it since nothing else is drawn underneath while it's
+        up."""
+        topPad, linePad, bottomPad, sidePad = 16, 6, 16, 18
+        lineHeights = [self._font_for(kind).get_height() for _, kind in _HELP_LINES]
+        contentHeight = sum(lineHeights) + linePad * (len(lineHeights) - 1)
+        maxTextWidth = max(self._font_for(kind).size(text)[0] for text, kind in _HELP_LINES)
+        panelW = min(self.width - 20, maxTextWidth + sidePad * 2)
+        panelH = topPad + contentHeight + bottomPad
+        panelX, panelY = (self.width - panelW) // 2, (self.height - panelH) // 2
+
+        pygame.draw.rect(self.screen, PANEL, (panelX, panelY, panelW, panelH), border_radius=12)
+        pygame.draw.rect(self.screen, PANEL_BORDER, (panelX, panelY, panelW, panelH), width=1, border_radius=12)
+        y = panelY + topPad
+        for text, kind in _HELP_LINES:
+            font = self._font_for(kind)
+            color = ACCENT if kind == "header" else FG
+            self.screen.blit(font.render(text, True, color), (panelX + sidePad, y))
+            y += font.get_height() + linePad
 
     def _draw_text(self, text, y, font, color, x=20):
         surf = font.render(text, True, color)
         self.screen.blit(surf, (x, y))
         return y + font.get_height() + 6
 
+    def _draw_text_popped(self, text, y, font, color, animStart, x=20):
+        """Like _draw_text, but pops in (from animStart) rather than
+        snapping straight to full size -- anchored at the same (x, y) a
+        plain _draw_text would use, and always advances y by the
+        *unscaled* line height so the pop itself never shifts surrounding
+        layout."""
+        surf = font.render(text, True, color)
+        scale = _pop_scale(animStart, duration=0.2, startScale=0.85)
+        self._scaled_blit(surf, {"midleft": (x, y + font.get_height() // 2)}, scale)
+        return y + font.get_height() + 6
+
     def _draw_header(self, y):
         holeName, difficulty, par, strokes, elapsed, bestStrokes, bestTime = self._header
-        panelRect = (10, y, self.width - 20, 96)
+
+        # Panel height is MEASURED from the three lines' real font metrics,
+        # not a hardcoded guess -- a fixed constant here (96, previously)
+        # silently clipped the "Best: ..." line whenever the actual
+        # rendered text turned out taller than whatever this machine's
+        # SysFont metrics were when that number was picked. topPad/lineGap
+        # below match exactly what _draw_text/_draw_text_popped actually
+        # advance by (font height + 6), so this can never drift out of
+        # sync with what's really drawn.
+        topPad, lineGap, bottomPad = 12, 6, 14
+        headerH, bodyH, smallH = (self._fontHeader.get_height(), self._fontBody.get_height(),
+                                   self._fontSmall.get_height())
+        panelHeight = topPad + headerH + lineGap + bodyH + lineGap + smallH + bottomPad
+
+        panelRect = (10, y, self.width - 20, panelHeight)
         pygame.draw.rect(self.screen, PANEL, panelRect, border_radius=10)
         pygame.draw.rect(self.screen, PANEL_BORDER, panelRect, width=1, border_radius=10)
-        self._draw_logo(self.width - 46, y + 48, scale=0.85)
+        self._draw_logo(self.width - 46, y + panelHeight // 2, scale=0.85)
 
-        innerY = y + 12
+        innerY = y + topPad
         parStr = f"  --  Par {par}" if par is not None else ""
         innerY = self._draw_text(f"{holeName} ({difficulty}){parStr}", innerY, self._fontHeader, ACCENT)
         minutes, seconds = divmod(int(elapsed), 60)
-        innerY = self._draw_text(f"Strokes: {strokes}      Time: {minutes}:{seconds:02d}", innerY,
-                                  self._fontBody, FG)
+        innerY = self._draw_text_popped(f"Strokes: {strokes}      Time: {minutes}:{seconds:02d}", innerY,
+                                         self._fontBody, FG, self._headerAnimStart)
         bestStr = f"Best: {bestStrokes} strokes / {bestTime:.1f}s" if bestStrokes is not None else "Best: --"
         self._draw_text(bestStr, innerY, self._fontSmall, DIM)
-        return y + 96 + 14
+        return y + panelHeight + 14
 
     def _draw_power_meter(self, y):
         from robo_putt.ball import power_color   # local import: keeps hud_window importable standalone for quick checks
         power, predictedDistance = self._power
+        # Ease the drawn fill toward the real target each frame instead of
+        # snapping -- power_phase already calls refresh() every step while
+        # a key is held, so this reads as a responsive-but-smoothed meter
+        # rather than a rigid bar. The percentage text below stays exact
+        # (uses `power`, not the eased value) so the number itself is never
+        # behind what the player actually dialed in.
+        self._displayedPower += (power - self._displayedPower) * 0.35
         barX, barW, barH = 20, self.width - 40, 28
         pygame.draw.rect(self.screen, BAR_EMPTY, (barX, y, barW, barH), border_radius=8)
-        fillW = int(barW * power)
+        fillW = int(barW * self._displayedPower)
         if fillW > 0:
-            r, g, b = power_color(power)
+            r, g, b = power_color(self._displayedPower)
             fillColor = (int(r * 255), int(g * 255), int(b * 255))
             pygame.draw.rect(self.screen, fillColor, (barX, y, fillW, barH), border_radius=8)
             # A thin lighter strip along the top of the fill -- a cheap

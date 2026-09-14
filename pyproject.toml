@@ -20,4 +20,13 @@ dependencies = [
 # run from -- the alternative (sys.path hacks in every entry-point script)
 # is what this avoids. See README.md's Setup section.
 [tool.setuptools]
-packages = ["arm", "robo_putt"]
+packages = ["arm", "robo_putt", "robo_putt.course", "robo_putt.audio"]
+
+# Non-.py files (procedural textures/audio, the favicon) live inside these
+# packages too (course/assets/, audio/assets/) -- package_data tells
+# setuptools to include them in a real (non-editable) install/build; an
+# editable install already sees them directly from the source tree either
+# way.
+[tool.setuptools.package-data]
+"robo_putt.course" = ["assets/*"]
+"robo_putt.audio" = ["assets/*"]

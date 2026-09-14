@@ -3,12 +3,14 @@
 This module is the orchestrator -- input phases, the swing sequence, and
 the top-level game loop. The supporting pieces live in their own modules,
 all within this package: motion.py (IK/joint motion + the
-base-repositioning stance mechanic), course_builder.py (spawning/tearing
-down one hole's course at a time), ball.py (ball physics + the
-deterministic power-to-speed mapping), hud_window.py (the separate 2D HUD
-window), camera.py (free-look camera), scores.py (persistence), course.py
-(hole layout data). The reusable KUKA arm control layer (IK-independent
-simulation setup + PID/gravity-comp control) lives one level up, in arm/.
+base-repositioning stance mechanic), course/ (hole layout data, spawning/
+tearing down one hole's course, obstacle variety, the shared palette --
+see course/__init__.py), ball.py (ball physics + the deterministic
+power-to-speed mapping), audio/ (procedurally-synthesized SFX/ambient),
+fx.py (impact/sink visual "juice"), hud_window.py (the separate 2D HUD
+window), camera.py (free-look camera), scores.py (persistence). The
+reusable KUKA arm control layer (IK-independent simulation setup +
+PID/gravity-comp control) lives one level up, in arm/.
 """
 import math
 import time
@@ -17,22 +19,24 @@ import pybullet as p
 
 from arm.simulation import setup_simulation
 from arm.controller import build_controllers, apply_control_step
-from robo_putt.course import HOLES, STAGE_TEE_XY
+from robo_putt.course import HOLES, STAGE_TEE_XY, DEFAULT_LANE_HALF_WIDTH
 from robo_putt.scores import load_scores, save_scores, update_if_better
 from robo_putt.motion import (
     compute_rest_pose, return_to_rest, move_to, solve_ik, interpolate_joints,
-    move_base_to_stance, attach_putter, TRANSIT_HEIGHT, APPROACH_STEPS,
+    move_base_to_stance, attach_putter, paint_arm, TRANSIT_HEIGHT, APPROACH_STEPS,
     END_EFFECTOR_INDEX,
 )
-from robo_putt.course_builder import (
+from robo_putt.course.builder import (
     hole_world_position, build_hole_course, teardown_course, spawn_ground_backdrop, spawn_scenery,
 )
 from robo_putt.ball import (
-    spawn_ball, ball_speed, distance_xy, is_sunk, animate_ball_sink, power_to_speed, power_to_distance,
-    power_color, STRIKE_HEIGHT,
+    spawn_ball, ball_speed, distance_xy, is_sunk, is_out_of_bounds, animate_ball_sink, power_to_speed,
+    power_to_distance, power_color, STRIKE_HEIGHT, apply_sand_effect,
 )
 from robo_putt.camera import CameraController
 from robo_putt.hud_window import HudWindow
+from robo_putt.audio import AudioManager
+from robo_putt import fx
 
 BACKSWING_DISTANCE = 0.10       # meters behind the ball the arm draws back to
 FOLLOW_THROUGH_DISTANCE = 0.10  # meters past the ball the arm continues through to
@@ -59,7 +63,7 @@ MAX_STROKES = 5      # putts allowed per hole before conceding and moving on
 
 # --- Aiming (two explicit confirm-with-Enter phases) --------------------
 
-def aim_phase(ballXY, holeXY, dt, hudIds, camera, hudWindow):
+def aim_phase(ballXY, holeXY, dt, hudIds, camera, hudWindow, audio):
     """Phase 1: adjust direction with Left/Right, Enter/Space to confirm.
     The robot doesn't move during this phase; the camera can (see
     camera.poll_and_apply, the sole per-step keyboard poll). The aim line
@@ -97,10 +101,11 @@ def aim_phase(ballXY, holeXY, dt, hudIds, camera, hudWindow):
 
         triggered = (keys.get(p.B3G_SPACE, 0) | keys.get(p.B3G_RETURN, 0)) & p.KEY_WAS_TRIGGERED
         if triggered:
+            audio.play("ui_confirm")
             return angle
 
 
-def power_phase(ballXY, angle, dt, hudIds, camera, hudWindow):
+def power_phase(ballXY, angle, dt, hudIds, camera, hudWindow, audio):
     """Phase 2: adjust power with Up/Down, Enter/Space commits and
     triggers the swing. Robot doesn't move here either -- the animation
     starts only once this returns.
@@ -161,6 +166,7 @@ def power_phase(ballXY, angle, dt, hudIds, camera, hudWindow):
             p.removeUserDebugItem(markerId)
             hudIds["landing_marker"] = -1
             hudWindow.clear_power()
+            audio.play("ui_confirm")
             return power
 
 
@@ -184,6 +190,7 @@ def wait_for_start(dt, camera, hudWindow):
         ("Press ENTER to start", "header", (255, 255, 100)),
         ("Aim: Left/Right, Enter   Power: Up/Down, Enter", "body", (215, 215, 215)),
         ("Camera: Alt+drag to orbit, scroll to zoom (or -/= keys)", "body", (215, 215, 215)),
+        ("Sound: M to mute/unmute   --   Help: H any time", "body", (215, 215, 215)),
     ])
     hudWindow.refresh()
     while True:
@@ -212,7 +219,7 @@ def show_hole_intro(hole, holeIndex, totalHoles, dt, camera, hudWindow):
 
 # --- Gameplay -------------------------------------------------------
 
-def run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle, power, ikBias, camera):
+def run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle, power, ikBias, camera, audio):
     """The scripted putter swing: stance -> backswing -> brief pause ->
     strike through the ball (launch velocity set right here, at the visual
     moment of impact) -> follow-through -> retract. Looks like a putt;
@@ -278,6 +285,7 @@ def run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle,
     impactAngles = solve_ik(armId, impactPoint, ikBias, targetOrientation=handOrientation, seedPose=backAngles)
     followAngles = solve_ik(armId, followPoint, ikBias, targetOrientation=handOrientation, seedPose=impactAngles)
 
+    audio.play("swing_whoosh")
     for _ in range(BACKSWING_PAUSE_STEPS):
         apply_control_step(armId, numJoints, backAngles, controllers, dt)
         camera.poll_and_apply(dt)
@@ -286,6 +294,9 @@ def run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle,
 
     speed = power_to_speed(power)
     p.resetBaseVelocity(ballId, linearVelocity=[speed * direction[0], speed * direction[1], 0])
+    audio.play("putt_impact")
+    fx.spawn_burst(impactPoint, color=[1, 1, 1], count=6, radius=0.04)
+    camera.shake()
 
     interpolate_joints(armId, numJoints, controllers, dt, impactAngles, followAngles, SWING_FOLLOW_STEPS, camera)
     move_to(armId, numJoints, controllers, dt, [followPoint[0], followPoint[1], TRANSIT_HEIGHT], APPROACH_STEPS,
@@ -293,7 +304,7 @@ def run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle,
 
 
 def attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPose, ikBias, hudIds,
-                  bestForHole, startTime, camera, hudWindow):
+                  bestForHole, startTime, camera, hudWindow, audio, hazardZones):
     ballId = spawn_ball(teeXY)
     # The arm's swing animation deliberately sweeps right through the
     # ball's position (it's a waypoint in the swing path) for visual
@@ -308,6 +319,7 @@ def attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPos
         p.setCollisionFilterPair(armId, ballId, linkIndex, -1, enableCollision=0)
     strokes = 0
     sunk = False
+    laneHalfWidth = hole.get("laneHalfWidth", DEFAULT_LANE_HALF_WIDTH)
 
     while strokes < MAX_STROKES and not sunk:
         return_to_rest(armId, numJoints, controllers, dt, restPose, camera)
@@ -327,8 +339,8 @@ def attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPos
         defaultDirection = (math.cos(defaultAngle), math.sin(defaultAngle))
         move_base_to_stance(armId, numJoints, controllers, restPose, ballXY, defaultDirection, dt, camera)
 
-        angle = aim_phase(ballXY, holeXY, dt, hudIds, camera, hudWindow)
-        power = power_phase(ballXY, angle, dt, hudIds, camera, hudWindow)
+        angle = aim_phase(ballXY, holeXY, dt, hudIds, camera, hudWindow, audio)
+        power = power_phase(ballXY, angle, dt, hudIds, camera, hudWindow, audio)
         strokes += 1
 
         bestStrokes = bestForHole["best_strokes"] if bestForHole else None
@@ -339,18 +351,56 @@ def attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPos
         hudWindow.clear_prompt()
         hudWindow.refresh()
 
-        run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle, power, ikBias, camera)
+        run_putt_animation(armId, numJoints, controllers, dt, ballId, ballXY, angle, power, ikBias, camera, audio)
 
         startedMoving = False
+        wasWallContact = False
+        wasInSand = False
+        trailSample = {"pos": None, "elapsed": 0.0}
         for step in range(SETTLE_STEPS):
             camera.poll_and_apply(dt)
             pos, _ = p.getBasePositionAndOrientation(ballId)
+            trailSample = fx.maybe_emit_trail(ballId, trailSample, dt)
+
+            isInSand = apply_sand_effect(ballId, pos[:2], hazardZones, wasInSand)
+            if isInSand and not wasInSand:
+                audio.play("sand_shuffle")
+            wasInSand = isInSand
+
+            # A "wall bank" is any ball contact whose normal is mostly
+            # horizontal (a vertical wall face) rather than mostly vertical
+            # (the ground the ball is rolling on, which it's in contact
+            # with almost every step) -- edge-triggered on the transition
+            # into contact so a sustained scrape against a wall plays the
+            # thud once, not every single physics step it persists.
+            contacts = p.getContactPoints(bodyA=ballId)
+            wallContacts = [c for c in contacts if abs(c[7][2]) < 0.5]
+            if wallContacts and not wasWallContact:
+                audio.play("wall_bank")
+                fx.spawn_burst(wallContacts[0][5], color=[0.65, 0.5, 0.3], count=5, radius=0.03)
+            wasWallContact = bool(wallContacts)
+
+            # A backstop, not a routine boundary: the perimeter walls
+            # already physically contain every side of the lane except the
+            # open tee end (see is_out_of_bounds's own docstring for why
+            # that end is open) -- a shot aimed badly enough with a full
+            # 360-degree aim could otherwise roll off into open terrain
+            # forever with nothing to stop or reset it.
+            if is_out_of_bounds(pos[:2], teeXY, holeXY, laneHalfWidth):
+                audio.play("wall_bank")
+                fx.spawn_burst(pos, color=[0.9, 0.55, 0.15], count=10, radius=0.06)
+                p.resetBasePositionAndOrientation(ballId, [ballXY[0], ballXY[1], STRIKE_HEIGHT], [0, 0, 0, 1])
+                p.resetBaseVelocity(ballId, linearVelocity=[0, 0, 0])
+                break
 
             speed = ball_speed(ballId)
             if speed > STOP_SPEED:
                 startedMoving = True
             if is_sunk(pos, holeXY, hole["radius"], speed):
                 sunk = True
+                audio.play("sink")
+                fx.spawn_burst([holeXY[0], holeXY[1], STRIKE_HEIGHT], color=[1.0, 0.85, 0.2],
+                                count=16, radius=0.12, lifeTime=0.4)
                 animate_ball_sink(ballId, holeXY, dt)
                 break
             if startedMoving and speed < STOP_SPEED and step > 20:
@@ -359,6 +409,7 @@ def attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPos
     if sunk:
         hudWindow.show_banner("SUNK!", (60, 220, 80))
     else:
+        audio.play("give_up")
         hudWindow.show_banner("Gave up", (220, 70, 70))
     hudWindow.refresh()
     for _ in range(int(1.2 / dt)):
@@ -376,6 +427,10 @@ def run_golf_round():
         groundColor=(0.32, 0.38, 0.23),       # only visible past the ground backdrop's edge -- blends with it
         spawnPedestal=False,   # the arm's base relocates every shot -- a fixed floor pedestal
                                 # would get visually stranded at the origin the moment it walks off
+        showGrid=False,        # the reference grid is a debug aid for the raw arm demos -- Robo-Putt
+                                # has its own real ground/lane geometry, and the grid otherwise showed
+                                # through as an unexplained white grid right at the start of every hole
+                                # (it's centered on the world origin, near the shared tee spot)
         # NOT --opengl2: confirmed directly (a side-by-side screenshot test,
         # not assumed) that PyBullet's "limited OpenGL2 fallback" renderer
         # silently drops every single addUserDebugText call -- it was
@@ -389,6 +444,14 @@ def run_golf_round():
     numJoints = p.getNumJoints(armId)
     controllers = build_controllers()
     dt = 1.0 / 240.0
+    # Recolored before anything else touches the arm -- setup_simulation's
+    # loadURDF spawns it in pybullet_data's stock blue/orange sample colors
+    # by default, and painting it only after the first return_to_rest (as
+    # an earlier version of this did) meant the player saw it animate into
+    # position in the wrong colors for a moment before snapping to white/
+    # orange. Painting it here, before it ever moves, means the stock
+    # colors are never visible at all.
+    paint_arm(armId, numJoints)
 
     p.configureDebugVisualizer(p.COV_ENABLE_SHADOWS, 1)
     # Plain click-drag always orbits the camera, even starting on top of
@@ -402,7 +465,9 @@ def run_golf_round():
 
     camera = CameraController()
     hudWindow = HudWindow()
+    audio = AudioManager()
     camera.hud = hudWindow   # pumped every simulation step -- see camera.poll_and_apply
+    camera.audio = audio     # 'M' to mute, polled the same way -- see camera.poll_and_apply
 
     # This is the pose the arm holds whenever it isn't actively over the
     # ball -- between shots, and the whole time it's walking to the next
@@ -445,10 +510,13 @@ def run_golf_round():
     # require holding Alt or Ctrl while dragging. A plain drag looking
     # like "nothing happened" is that, not a bug in this game.
     print("  Camera: hold Alt (or Ctrl) + drag to orbit, scroll/pinch to zoom, or -/= keys to zoom.")
+    print("  Sound:  M to mute/unmute.")
+    print("  Help:   H any time to show/hide the controls overlay.")
     print("  A second small window shows strokes/timer/power -- keep keyboard focus on the")
     print("  main 3D window, though; that's the one that reads your input.")
 
     wait_for_start(dt, camera, hudWindow)
+    audio.start_ambient()
     startTime = time.time()
     results = []
 
@@ -456,7 +524,7 @@ def run_golf_round():
         for holeIndex, hole in enumerate(HOLES):
             teeXY = STAGE_TEE_XY
             holeXY = hole_world_position(hole, teeXY)
-            bodyIds = build_hole_course(hole, holeIndex, teeXY, holeXY)
+            bodyIds, hazardZones = build_hole_course(hole, holeIndex, teeXY, holeXY)
 
             midX, midY = (teeXY[0] + holeXY[0]) / 2, (teeXY[1] + holeXY[1]) / 2
             camera.recenter((midX, midY), distance_xy(teeXY, holeXY))
@@ -480,7 +548,7 @@ def run_golf_round():
             print(f"\nHole {holeIndex + 1}/{len(HOLES)}: {hole['name']} ({hole['difficulty']}, "
                   f"par {hole.get('par', '?')}) -- go!")
             sunk, strokes = attempt_hole(armId, numJoints, controllers, dt, hole, teeXY, holeXY, restPose, ikBias,
-                                          hudIds, bestForHole, startTime, camera, hudWindow)
+                                          hudIds, bestForHole, startTime, camera, hudWindow, audio, hazardZones)
             elapsed = time.time() - startTime
             results.append((hole["name"], sunk, strokes, elapsed, hole.get("par")))
             print(f"  {'SUNK' if sunk else 'gave up'} in {strokes} stroke(s) -- {elapsed:.1f}s elapsed")
@@ -494,6 +562,7 @@ def run_golf_round():
         print(f"\nLost connection to the PyBullet window ({exc}). "
               "If this keeps happening, try closing other GPU-heavy apps, or "
               "re-run after a moment -- this is a GUI/driver hiccup, not a game-logic error.")
+        audio.close()
         hudWindow.close()
         return
 
@@ -524,6 +593,7 @@ def run_golf_round():
         (summary, "body", (215, 215, 215)),
     ])
     hudWindow.refresh()
+    audio.play("round_complete")
     print(summary)
 
     print("Round finished. Close either window when you're done looking.")
@@ -532,6 +602,7 @@ def run_golf_round():
             camera.poll_and_apply(1.0 / 60.0)
     except p.error:
         pass
+    audio.close()
     hudWindow.close()
 
 

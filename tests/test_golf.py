@@ -24,7 +24,8 @@ try:
     import pybullet_data
     from robo_putt import game as gg
     from robo_putt import ball as ball_module
-    from robo_putt import course_builder
+    from robo_putt.course import builder as course_builder
+    from robo_putt.course import hazards
     from robo_putt import motion as robot_motion
     from arm.controller import build_controllers
     from robo_putt.camera import CameraController
@@ -51,6 +52,19 @@ if PYBULLET_AVAILABLE:
         def show_title(self, *a, **k): pass
         def pump(self): pass
         def refresh(self): pass
+        def close(self): pass
+
+
+    class NullAudio:
+        """A do-nothing stand-in for audio.AudioManager -- the real one
+        opens an actual pygame mixer/audio device, which has no business
+        being touched by `python -m unittest`. AudioManager itself already
+        no-ops safely with no audio device (see its own try/except), but a
+        dedicated null object keeps these tests from depending on there
+        being one at all."""
+        def play(self, *a, **k): pass
+        def start_ambient(self): pass
+        def toggle_mute(self): return False
         def close(self): pass
 
 
@@ -266,6 +280,27 @@ class TestHudWindow(unittest.TestCase):
     def test_pump_does_not_raise(self):
         self.window.pump()
 
+    def test_toast_draws_and_then_self_clears_after_expiry(self):
+        # Sets the expiry directly rather than sleeping past a short
+        # duration -- other test classes in this suite monkeypatch the
+        # process-wide time.sleep to a no-op (see TestPuttPhysics etc.)
+        # without restoring it, so a real sleep() here isn't reliable
+        # depending on run order.
+        self.window.show_toast("Sound: muted")
+        self.window.refresh()   # not yet expired -- must not raise
+        self.assertIsNotNone(self.window._toast)
+        import time
+        self.window._toast = (self.window._toast[0], time.time() - 1)   # force-expire it
+        self.window.refresh()   # past expiry -- must self-clear, not raise
+        self.assertIsNone(self.window._toast)
+
+    def test_help_overlay_toggles_and_draws_without_raising(self):
+        self.window.set_header("The Long Green", "easy", 2, 1, 12.4, 3, 20.1)
+        self.window.toggle_help()
+        self.window.refresh()   # help drawn on top of the header -- must not raise
+        self.window.toggle_help()
+        self.window.refresh()   # toggled back off -- must not raise either
+
 
 @unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
 class TestHoleGeometry(unittest.TestCase):
@@ -307,12 +342,43 @@ class TestSinkDetection(unittest.TestCase):
 
 
 @unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestOutOfBounds(unittest.TestCase):
+    """Regression coverage for the "full 360-degree aim has no backstop"
+    gap: the perimeter walls (course_builder.build_hole_course) contain
+    every side of the lane except the open tee end -- a shot aimed
+    straight back through it had nothing to stop or ever detect it before
+    ball.is_out_of_bounds existed."""
+
+    TEE = (0.0, 0.0)
+    HOLE = (3.0, 0.0)
+    LANE_HALF_WIDTH = 0.5
+
+    def test_ball_on_the_lane_is_in_bounds(self):
+        self.assertFalse(ball_module.is_out_of_bounds((1.5, 0.1), self.TEE, self.HOLE, self.LANE_HALF_WIDTH))
+
+    def test_ball_at_the_hole_is_in_bounds(self):
+        self.assertFalse(ball_module.is_out_of_bounds(self.HOLE, self.TEE, self.HOLE, self.LANE_HALF_WIDTH))
+
+    def test_ball_hit_straight_back_through_the_open_tee_end_is_out_of_bounds(self):
+        self.assertTrue(ball_module.is_out_of_bounds((-1.0, 0.0), self.TEE, self.HOLE, self.LANE_HALF_WIDTH))
+
+    def test_ball_pushed_past_the_side_wall_is_out_of_bounds(self):
+        self.assertTrue(ball_module.is_out_of_bounds((1.5, 1.5), self.TEE, self.HOLE, self.LANE_HALF_WIDTH))
+
+    def test_ball_just_past_the_hole_within_margin_is_still_in_bounds(self):
+        # A putt that rolls a little past the cup toward the far wall
+        # shouldn't count as out of bounds -- only a real escape should.
+        self.assertFalse(ball_module.is_out_of_bounds((3.2, 0.0), self.TEE, self.HOLE, self.LANE_HALF_WIDTH))
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
 class TestObstacleGaps(unittest.TestCase):
     """Regression coverage for the "Hole 5 is stuck" bug: a centered
     obstacle with a half-length large enough to leave less than a ball's
-    width of clearance on either side. safe_obstacle_length() /
-    safe_island_radius() are supposed to make that geometrically
-    impossible, no matter what course.py asks for."""
+    width of clearance on either side. hazards.safe_obstacle_length() /
+    safe_island_radius() / safe_sand_radius() / safe_windmill_blade_half_length()
+    are supposed to make that geometrically impossible, no matter what
+    course.py asks for."""
 
     LANE_HALF_WIDTH = 0.5   # an arbitrary fixed width for the generic parametrized checks below
 
@@ -321,46 +387,78 @@ class TestObstacleGaps(unittest.TestCase):
         same geometry build_hole_course places a wall with: it spans
         [lateralOffset - length, lateralOffset + length] across the lane,
         which itself spans [-laneHalfWidth, +laneHalfWidth]."""
-        length = course_builder.safe_obstacle_length(lateralOffset, requestedLength, laneHalfWidth)
+        length = hazards.safe_obstacle_length(lateralOffset, requestedLength, laneHalfWidth)
         if lateralOffset >= 0:
             return (lateralOffset - length) - (-laneHalfWidth)   # open side is the near-edge
         return laneHalfWidth - (lateralOffset + length)           # open side is the far-edge
 
-    def _island_clear_gap(self, requestedRadius, laneHalfWidth):
-        """The clear width on *either* side of a centered island obstacle."""
-        radius = course_builder.safe_island_radius(requestedRadius, laneHalfWidth)
+    def _centered_clear_gap(self, requestedRadius, laneHalfWidth, clampFn):
+        """The clear width on *either* side of a centered circular/blade
+        obstacle -- shared shape by island/sand/windmill, just with a
+        different clamp function each."""
+        radius = clampFn(requestedRadius, laneHalfWidth)
         return laneHalfWidth - radius
 
     def test_centered_obstacle_still_leaves_minimum_gap(self):
         # this is exactly the shape of the original Hole 5 bug: offset 0,
         # a requested length that would otherwise choke the whole lane
         gap = self._clear_gap(lateralOffset=0.0, requestedLength=0.11)
-        self.assertGreaterEqual(gap, course_builder.MIN_OBSTACLE_GAP - 1e-9)
+        self.assertGreaterEqual(gap, hazards.MIN_OBSTACLE_GAP - 1e-9)
 
     def test_offset_obstacle_leaves_at_least_the_minimum_gap(self):
         for lateralOffset in (0.05, 0.08, 0.10, -0.05, -0.09):
             for requestedLength in (0.05, 0.08, 0.11, 0.15, 0.30):
                 gap = self._clear_gap(lateralOffset, requestedLength)
-                self.assertGreaterEqual(gap, course_builder.MIN_OBSTACLE_GAP - 1e-9,
+                self.assertGreaterEqual(gap, hazards.MIN_OBSTACLE_GAP - 1e-9,
                                          msg=f"offset={lateralOffset} requested={requestedLength} -> gap={gap}")
 
     def test_island_obstacle_leaves_at_least_the_minimum_gap_on_both_sides(self):
         for laneHalfWidth in (0.4, 0.5, 0.65):
             for requestedRadius in (0.1, 0.18, 0.3, 0.6):
-                gap = self._island_clear_gap(requestedRadius, laneHalfWidth)
-                self.assertGreaterEqual(gap, course_builder.MIN_OBSTACLE_GAP - 1e-9,
+                gap = self._centered_clear_gap(requestedRadius, laneHalfWidth, hazards.safe_island_radius)
+                self.assertGreaterEqual(gap, hazards.MIN_OBSTACLE_GAP - 1e-9,
                                          msg=f"laneHalfWidth={laneHalfWidth} requested={requestedRadius} -> gap={gap}")
+
+    def test_sand_obstacle_leaves_at_least_the_minimum_gap_on_both_sides(self):
+        # Sand never blocks the ball at all (no collision shape), but its
+        # footprint is still capped the same way -- this confirms it can
+        # never be authored wide enough to visually span the whole lane.
+        for laneHalfWidth in (0.4, 0.5, 0.65):
+            for requestedRadius in (0.1, 0.2, 0.35, 0.7):
+                gap = self._centered_clear_gap(requestedRadius, laneHalfWidth, hazards.safe_sand_radius)
+                self.assertGreaterEqual(gap, hazards.MIN_OBSTACLE_GAP - 1e-9,
+                                         msg=f"laneHalfWidth={laneHalfWidth} requested={requestedRadius} -> gap={gap}")
+
+    def test_windmill_blade_leaves_at_least_the_minimum_gap_on_both_sides(self):
+        # The blade's single worst-case (fully cross-lane) moment -- every
+        # other rotation angle is strictly more open than this.
+        for laneHalfWidth in (0.35, 0.4, 0.5, 0.65):
+            for requestedHalfLength in (0.15, 0.25, 0.4, 0.8):
+                gap = self._centered_clear_gap(requestedHalfLength, laneHalfWidth,
+                                                hazards.safe_windmill_blade_half_length)
+                self.assertGreaterEqual(gap, hazards.MIN_OBSTACLE_GAP - 1e-9,
+                                         msg=f"laneHalfWidth={laneHalfWidth} requested={requestedHalfLength} -> gap={gap}")
 
     def test_all_course_obstacles_leave_a_passable_gap(self):
         for hole in HOLES:
             laneHalfWidth = hole.get("laneHalfWidth", course.DEFAULT_LANE_HALF_WIDTH)
             for obstacle in hole.get("obstacles", []):
-                if obstacle.get("shape") == "island":
-                    gap = self._island_clear_gap(obstacle.get("radius", 0.15), laneHalfWidth)
+                shape = obstacle.get("shape")
+                if shape == "island":
+                    gap = self._centered_clear_gap(obstacle.get("radius", 0.15), laneHalfWidth,
+                                                    hazards.safe_island_radius)
+                elif shape == "sand":
+                    gap = self._centered_clear_gap(obstacle.get("radius", 0.2), laneHalfWidth,
+                                                    hazards.safe_sand_radius)
+                elif shape == "windmill":
+                    gap = self._centered_clear_gap(laneHalfWidth * obstacle.get("gapFraction", 0.55), laneHalfWidth,
+                                                    hazards.safe_windmill_blade_half_length)
+                elif shape == "ramp":
+                    continue   # spans the full lane width by design -- always passable, nothing to clamp
                 else:
                     gap = self._clear_gap(obstacle.get("lateralOffset", 0.15), obstacle.get("length", 0.15),
                                            laneHalfWidth)
-                self.assertGreaterEqual(gap, course_builder.MIN_OBSTACLE_GAP - 1e-9,
+                self.assertGreaterEqual(gap, hazards.MIN_OBSTACLE_GAP - 1e-9,
                                          msg=f"{hole['name']}'s obstacle at {obstacle['at']} is too tight")
 
     def test_funnel_gate_leaves_a_wide_gap(self):
@@ -376,7 +474,7 @@ class TestObstacleGaps(unittest.TestCase):
 
         spans = []
         for obstacle in gateObstacles:
-            length = course_builder.safe_obstacle_length(obstacle["lateralOffset"], obstacle["length"], laneHalfWidth)
+            length = hazards.safe_obstacle_length(obstacle["lateralOffset"], obstacle["length"], laneHalfWidth)
             offset = obstacle["lateralOffset"]
             spans.append((offset - length, offset + length))  # (near edge, far edge), lateral coords
 
@@ -385,7 +483,7 @@ class TestObstacleGaps(unittest.TestCase):
         # wall's far edge.
         leftSpan, rightSpan = sorted(spans)
         gateWidth = rightSpan[0] - leftSpan[1]
-        self.assertGreaterEqual(gateWidth, course_builder.MIN_OBSTACLE_GAP - 1e-9,
+        self.assertGreaterEqual(gateWidth, hazards.MIN_OBSTACLE_GAP - 1e-9,
                                  msg=f"funnel gate spans={spans}, computed gateWidth={gateWidth}")
 
 
@@ -470,7 +568,7 @@ class TestPuttPhysics(unittest.TestCase):
         # glancing off a wall at an angle should retain a meaningful
         # fraction of its tangential (along-the-wall) motion, not stop
         # dead the instant it touches the wall.
-        from robo_putt.course_builder import spawn_wall
+        from robo_putt.course.hazards import spawn_wall
         wallId = spawn_wall([1.0, 0, 0.05], [0.02, 1.0, 0.05], yawDeg=0, restitution=0.4)
         p.changeDynamics(wallId, -1, lateralFriction=0.4, restitution=0.4)
 
@@ -491,7 +589,7 @@ class TestPuttPhysics(unittest.TestCase):
                             msg=f"ball only slid to y={finalPos[1]:.3f} along the wall -- looks stuck, not glancing")
 
     def _head_on_rebound(self, incidentSpeed):
-        from robo_putt.course_builder import spawn_wall
+        from robo_putt.course.hazards import spawn_wall
         wallId = spawn_wall([1.0, 0, 0.05], [0.02, 1.0, 0.05], yawDeg=0, restitution=0.4)
         p.changeDynamics(wallId, -1, lateralFriction=0.4, restitution=0.4)
         ballId = ball_module.spawn_ball((0.0, 0.0))
@@ -774,6 +872,76 @@ class TestSwingKeyframeAccuracy(unittest.TestCase):
 
 
 @unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
+class TestPutterContactAtImpact(unittest.TestCase):
+    """Tighter, more meaningful coverage than TestSwingKeyframeAccuracy's
+    0.10m end-effector-only tolerance (5x the ball's own 0.02m radius --
+    loose enough to pass even with a visible near-miss). This checks the
+    actual PUTTER HEAD body attach_putter returns -- what the player
+    actually sees -- against the ball's position at the real impact
+    keyframe, for every hole. Measured directly (not guessed) before
+    picking this bound: the head-vs-ball centroid distance is consistently
+    well under the ball's radius once attach_putter's enlarged head
+    (halfExtents [0.02, 0.06, 0.025]) is in place."""
+
+    def setUp(self):
+        gg.time.sleep = lambda *_a, **_k: None
+        p.connect(p.DIRECT)
+        p.setAdditionalSearchPath(pybullet_data.getDataPath())
+        p.setGravity(0, 0, -9.8)
+        p.setTimeStep(1.0 / 240.0)
+        p.loadURDF("plane.urdf")
+        self.armId = p.loadURDF("kuka_iiwa/model.urdf", basePosition=[0, 0, robot_motion.BASE_HEIGHT],
+                                 useFixedBase=True)
+        self.numJoints = p.getNumJoints(self.armId)
+        for i in range(self.numJoints):
+            p.setJointMotorControl2(self.armId, i, p.VELOCITY_CONTROL, force=0)
+        self.controllers = build_controllers()
+        self.dt = 1.0 / 240.0
+        self.restPose, lo, hi, ranges = robot_motion.compute_rest_pose(
+            self.armId, self.numJoints, target=[0.38, 0, 0.22])
+        self.ikBias = (self.restPose, lo, hi, ranges)
+        self.camera = CameraController()
+        robot_motion.return_to_rest(self.armId, self.numJoints, self.controllers, self.dt, self.restPose,
+                                     self.camera)
+        self.headId = robot_motion.attach_putter(self.armId)
+
+    def tearDown(self):
+        p.disconnect()
+
+    def test_putter_head_overlaps_the_ball_at_impact_for_every_hole(self):
+        MAX_HEAD_ERROR = ball_module.BALL_RADIUS  # the head's centroid must land within the ball's own radius
+        for hole in HOLES:
+            teeXY = STAGE_TEE_XY
+            holeXY = course_builder.hole_world_position(hole, teeXY)
+            angle = math.atan2(holeXY[1] - teeXY[1], holeXY[0] - teeXY[0])
+            direction = (math.cos(angle), math.sin(angle))
+
+            robot_motion.return_to_rest(self.armId, self.numJoints, self.controllers, self.dt, self.restPose,
+                                         self.camera)
+            robot_motion.move_base_to_stance(self.armId, self.numJoints, self.controllers, self.restPose,
+                                              teeXY, direction, self.dt, self.camera)
+
+            backPoint = [teeXY[0] - direction[0] * 0.10, teeXY[1] - direction[1] * 0.10, ball_module.STRIKE_HEIGHT]
+            impactPoint = [teeXY[0], teeXY[1], ball_module.STRIKE_HEIGHT]
+
+            robot_motion.move_to(self.armId, self.numJoints, self.controllers, self.dt, backPoint, 300,
+                                  self.ikBias, self.camera, seedPose=[0.0] * self.numJoints)
+            backAngles = [p.getJointState(self.armId, i)[0] for i in range(self.numJoints)]
+            handOrientation = p.getLinkState(self.armId, robot_motion.END_EFFECTOR_INDEX,
+                                              computeForwardKinematics=True)[1]
+            impactAngles = robot_motion.solve_ik(self.armId, impactPoint, self.ikBias,
+                                                  targetOrientation=handOrientation, seedPose=backAngles)
+            robot_motion.interpolate_joints(self.armId, self.numJoints, self.controllers, self.dt,
+                                             backAngles, impactAngles, 100, self.camera)
+
+            headPos, _ = p.getBasePositionAndOrientation(self.headId)
+            headErr = math.dist(headPos, impactPoint)
+            self.assertLess(headErr, MAX_HEAD_ERROR,
+                             msg=f"{hole['name']}: putter head is {headErr:.4f}m from the ball at impact -- "
+                                 f"exceeds the ball's own radius ({MAX_HEAD_ERROR}m), so it wouldn't visually touch")
+
+
+@unittest.skipUnless(PYBULLET_AVAILABLE, "pybullet not importable in this environment")
 class TestIntroScreens(unittest.TestCase):
     """wait_for_start / show_hole_intro -- the round's start screen and
     per-hole title cards. Exercised headless: show_hole_intro must
@@ -829,10 +997,10 @@ class TestFullRoundIntegration(unittest.TestCase):
         self._real_aim_phase = gg.aim_phase
         self._real_power_phase = gg.power_phase
 
-        def scripted_aim(ballXY, holeXY, dt, hudIds, camera, hudWindow):
+        def scripted_aim(ballXY, holeXY, dt, hudIds, camera, hudWindow, audio):
             return math.atan2(holeXY[1] - ballXY[1], holeXY[0] - ballXY[0])
 
-        def scripted_power(ballXY, angle, dt, hudIds, camera, hudWindow):
+        def scripted_power(ballXY, angle, dt, hudIds, camera, hudWindow, audio):
             return 1.0  # always full power -- worst case for "does it ever crash"
 
         gg.aim_phase = scripted_aim
@@ -855,6 +1023,7 @@ class TestFullRoundIntegration(unittest.TestCase):
         self.ikBias = (self.restPose, lo, hi, ranges)
         self.camera = CameraController()
         self.hudWindow = NullHudWindow()
+        self.audio = NullAudio()
         robot_motion.return_to_rest(self.armId, self.numJoints, self.controllers, self.dt, self.restPose,
                                      self.camera)
 
@@ -869,11 +1038,12 @@ class TestFullRoundIntegration(unittest.TestCase):
         for holeIndex, hole in enumerate(HOLES):
             teeXY = STAGE_TEE_XY
             holeXY = course_builder.hole_world_position(hole, teeXY)
-            bodyIds = course_builder.build_hole_course(hole, holeIndex, teeXY, holeXY)
+            bodyIds, hazardZones = course_builder.build_hole_course(hole, holeIndex, teeXY, holeXY)
 
             sunk, strokes = gg.attempt_hole(
                 self.armId, self.numJoints, self.controllers, self.dt, hole, teeXY, holeXY,
-                self.restPose, self.ikBias, hudIds, None, startTime, self.camera, self.hudWindow,
+                self.restPose, self.ikBias, hudIds, None, startTime, self.camera, self.hudWindow, self.audio,
+                hazardZones,
             )
 
             self.assertGreaterEqual(strokes, 1)

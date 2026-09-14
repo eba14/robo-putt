@@ -3,16 +3,20 @@
 Each hole is its own separate course: only one hole's lane/walls/flag ever
 exist in the world at once (build_hole_course spawns one, teardown_course
 removes it before the next). Positions are computed from a shared tee spot
-plus each hole's own distance/angle -- see course.py.
+plus each hole's own distance/angle -- see layout.py. Obstacle-shape
+spawning itself (walls, islands, sand, ramps, windmills) lives in
+hazards.py -- this module keeps only what every hole has regardless of
+which obstacles it picks: the lane, its perimeter walls, the tee, the cup,
+plus the once-per-round backdrop/scenery.
 """
 import math
 import os
 
 import pybullet as p
 
-from robo_putt.course import STAGE_TEE_XY, DEFAULT_LANE_HALF_WIDTH
-
-MIN_OBSTACLE_GAP = 0.13   # meters -- guaranteed clear width on the open side of every obstacle
+from robo_putt.course.layout import STAGE_TEE_XY, DEFAULT_LANE_HALF_WIDTH
+from robo_putt.course.hazards import spawn_wall, spawn_obstacle
+from robo_putt.course import palette
 
 _ASSETS_DIR = os.path.join(os.path.dirname(__file__), "assets")
 _textureCache = {}   # path -> pybullet textureUniqueId, loaded from disk at most once per process
@@ -50,18 +54,27 @@ def spawn_ground_backdrop(center=STAGE_TEE_XY, halfExtent=60.0):
 
 
 def _spawn_tree(position):
-    trunk = p.createVisualShape(p.GEOM_CYLINDER, radius=0.02, length=0.18, rgbaColor=[0.4, 0.28, 0.15, 1])
+    """A fuller canopy -- three layered, offset, varying-size/color spheres
+    (from palette.FOLIAGE_GREENS) instead of one single sphere-on-a-stick,
+    for a less "one ball glued to a pole" silhouette."""
+    trunk = p.createVisualShape(p.GEOM_CYLINDER, radius=0.02, length=0.18, rgbaColor=palette.TRUNK_BROWN)
     p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=trunk,
                        basePosition=[position[0], position[1], 0.09])
-    foliage = p.createVisualShape(p.GEOM_SPHERE, radius=0.09, rgbaColor=[0.18, 0.42, 0.16, 1])
-    p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=foliage,
-                       basePosition=[position[0], position[1], 0.24])
+    lobes = [(0.0, 0.0, 0.24, 0.095), (0.05, 0.03, 0.20, 0.07), (-0.045, -0.02, 0.29, 0.065)]
+    for i, (dx, dy, dz, radius) in enumerate(lobes):
+        foliage = p.createVisualShape(p.GEOM_SPHERE, radius=radius, rgbaColor=palette.FOLIAGE_GREENS[i])
+        p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=foliage,
+                           basePosition=[position[0] + dx, position[1] + dy, dz])
 
 
 def _spawn_bush(position):
-    bush = p.createVisualShape(p.GEOM_SPHERE, radius=0.045, rgbaColor=[0.22, 0.46, 0.20, 1])
-    p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=bush,
-                       basePosition=[position[0], position[1], 0.04])
+    """Two overlapping, slightly offset spheres instead of one -- reads as
+    an irregular clump rather than a single perfect ball."""
+    lobes = [(0.0, 0.0, 0.04, 0.045), (0.03, 0.025, 0.035, 0.032)]
+    for dx, dy, dz, radius in lobes:
+        bush = p.createVisualShape(p.GEOM_SPHERE, radius=radius, rgbaColor=palette.BUSH_GREEN)
+        p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=bush,
+                           basePosition=[position[0] + dx, position[1] + dy, dz])
 
 
 def spawn_scenery(center=STAGE_TEE_XY):
@@ -90,37 +103,48 @@ def hole_world_position(hole, teeXY=STAGE_TEE_XY):
     return (hx, hy)
 
 
-def safe_obstacle_length(lateralOffset, requestedLength, laneHalfWidth, minGap=MIN_OBSTACLE_GAP):
-    """Clamp an obstacle's half-length so the gap on the open side of the
-    lane (opposite whichever way lateralOffset leans) is never less than
-    minGap, regardless of what's requested -- see build_hole_course."""
-    maxLength = abs(lateralOffset) + laneHalfWidth - minGap
-    return max(0.03, min(requestedLength, maxLength))
+def _spawn_water_surround(midX, midY, teeXY, holeXY, laneLength, laneHalfWidth, perp):
+    """Visual-only water for holes marked "elevated" in course.py (Island
+    Green, The Gauntlet): a big, opaque, water-colored ground patch that
+    replaces the grass backdrop locally, spawned at a height between the
+    shared grass backdrop (spawn_ground_backdrop, ~0.0005) and the lane
+    surface (~0.001) so it reads as "this area is water" without changing
+    the lane/wall/ball physics at all -- the lane's own already-existing
+    walls (0.10m tall) are what read as "holding the green up," so there's
+    no separate cliff geometry to build and no risk of the kind of
+    arm-reachability problems this project spent a long time eliminating,
+    which a genuinely *raised* platform would have reintroduced (the ball
+    spawn height, STRIKE_HEIGHT, and every swing keyframe all assume the
+    play surface sits at the world's actual z=0 -- this never touches
+    that)."""
+    ids = []
+    coverage = laneLength / 2 + 1.8
+    waterVisual = p.createVisualShape(p.GEOM_BOX, halfExtents=[coverage, coverage, 0.001],
+                                       rgbaColor=palette.WATER_BLUE)
+    ids.append(p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=waterVisual,
+                                  basePosition=[midX, midY, 0.0007]))
 
-
-def safe_island_radius(requestedRadius, laneHalfWidth, minGap=MIN_OBSTACLE_GAP):
-    """Clamp a centered circular "island" obstacle's radius so a passable
-    gap of at least minGap remains on *both* sides of the lane."""
-    maxRadius = laneHalfWidth - minGap
-    return max(0.05, min(requestedRadius, maxRadius))
-
-
-def spawn_wall(position, halfExtents, yawDeg=0, restitution=0.4):
-    collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=halfExtents)
-    visual = p.createVisualShape(p.GEOM_BOX, halfExtents=halfExtents, rgbaColor=[0.55, 0.45, 0.28, 1])
-    orientation = p.getQuaternionFromEuler([0, 0, math.radians(yawDeg)])
-    wallId = p.createMultiBody(baseMass=0, baseCollisionShapeIndex=collision,
-                                baseVisualShapeIndex=visual, basePosition=position,
-                                baseOrientation=orientation)
-    p.changeDynamics(wallId, -1, restitution=restitution, lateralFriction=0.4)
-    return wallId
+    # A handful of shore rocks just outside the lane's walls -- purely
+    # decorative, reinforces the "water's edge" read.
+    dx, dy = holeXY[0] - teeXY[0], holeXY[1] - teeXY[1]
+    rockSpecs = [(0.25, 1, 0.04), (0.25, -1, 0.032), (0.55, 1, 0.028),
+                 (0.55, -1, 0.045), (0.8, 1, 0.035), (0.8, -1, 0.03)]
+    for t, side, radius in rockSpecs:
+        rx = teeXY[0] + dx * t + perp[0] * (laneHalfWidth + 0.12) * side
+        ry = teeXY[1] + dy * t + perp[1] * (laneHalfWidth + 0.12) * side
+        rockVisual = p.createVisualShape(p.GEOM_SPHERE, radius=radius, rgbaColor=palette.SHORE_ROCK)
+        ids.append(p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=rockVisual,
+                                      basePosition=[rx, ry, radius * 0.6]))
+    return ids
 
 
 def build_hole_course(hole, holeIndex, teeXY, holeXY):
-    """Spawns everything for exactly one hole's course. Returns the list of
-    body ids so run_golf_round can tear them down before the next hole --
-    each hole is its own separate course, not a shared board, so only one
-    of these is ever in the world at a time."""
+    """Spawns everything for exactly one hole's course. Returns
+    (bodyIds, hazardZones): bodyIds is what run_golf_round tears down
+    before the next hole (each hole is its own separate course, not a
+    shared board, so only one of these is ever in the world at a time);
+    hazardZones is the (usually empty) list of live-position-check hazards
+    -- see the comment above the obstacle loop below."""
     ids = []
 
     dx, dy = holeXY[0] - teeXY[0], holeXY[1] - teeXY[1]
@@ -167,35 +191,36 @@ def build_hole_course(hole, holeIndex, teeXY, holeXY):
                            [laneLength / 2 + 0.15, wallThickness, z], yawDeg=laneAngleDeg))
     ids.append(spawn_wall(farEnd, [wallThickness, laneHalfWidth, z], yawDeg=laneAngleDeg))
 
-    # Every obstacle is either a cross-lane bank-shot wall (blocks the
-    # straight line, offset to one side -- safe_obstacle_length() clamps it
-    # so a clear, passable gap is *guaranteed* on the open side, regardless
-    # of what's authored in course.py) or a centered circular "island"
-    # pillar that must be routed around on either side (safe_island_radius()
-    # gives the same guarantee on both sides at once). A hole-unpassable
+    # Thin corner posts where the side rails meet the far wall -- visual
+    # only (no collision shape; the walls above already provide the real
+    # boundary), purely to break up the hard box-on-box seam that read as
+    # part of the "blocky" look. A slightly larger radius than the wall's
+    # own thickness so it reads as a distinct post, not a seam artifact.
+    for cornerSign in (1, -1):
+        cornerX = farEnd[0] + perp[0] * laneHalfWidth * cornerSign
+        cornerY = farEnd[1] + perp[1] * laneHalfWidth * cornerSign
+        postVisual = p.createVisualShape(p.GEOM_CYLINDER, radius=wallThickness * 1.2, length=wallHeight,
+                                          rgbaColor=palette.WOOD_RAIL)
+        ids.append(p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=postVisual,
+                                      basePosition=[cornerX, cornerY, z]))
+
+    if hole.get("elevated"):
+        ids.extend(_spawn_water_surround(midX, midY, teeXY, holeXY, laneLength, laneHalfWidth, perp))
+
+    # Every obstacle shape (wall/island/sand/ramp/windmill -- see
+    # hazards.py) is clamped so a passable gap is *guaranteed* somewhere,
+    # regardless of what's authored in course.py -- a hole-unpassable
     # obstacle can't happen again by construction, not just by careful
-    # tuning -- see test_golf.py's TestObstacleGaps.
+    # tuning. See test_golf.py's TestObstacleGaps. hazardZones collects
+    # only the shapes that need a live per-step position check against the
+    # ball (currently just "sand") for attempt_hole's settle loop.
+    hazardZones = []
     for obstacle in hole.get("obstacles", []):
-        at = obstacle["at"]
-        obX = teeXY[0] + dx * at
-        obY = teeXY[1] + dy * at
-
-        if obstacle.get("shape") == "island":
-            radius = safe_island_radius(obstacle.get("radius", 0.15), laneHalfWidth)
-            collision = p.createCollisionShape(p.GEOM_CYLINDER, radius=radius, height=0.12)
-            visual = p.createVisualShape(p.GEOM_CYLINDER, radius=radius, length=0.12,
-                                          rgbaColor=[0.5, 0.42, 0.3, 1])
-            islandId = p.createMultiBody(baseMass=0, baseCollisionShapeIndex=collision,
-                                          baseVisualShapeIndex=visual, basePosition=[obX, obY, 0.06])
-            p.changeDynamics(islandId, -1, restitution=0.3, lateralFriction=0.4)
-            ids.append(islandId)
-            continue
-
-        lateralOffset = obstacle.get("lateralOffset", 0.15)
-        length = safe_obstacle_length(lateralOffset, obstacle.get("length", 0.15), laneHalfWidth)
-        wallX = obX + perp[0] * lateralOffset
-        wallY = obY + perp[1] * lateralOffset
-        ids.append(spawn_wall([wallX, wallY, wallHeight / 2], [0.03, length, wallHeight / 2], yawDeg=laneAngleDeg))
+        obPos = (teeXY[0] + dx * obstacle["at"], teeXY[1] + dy * obstacle["at"])
+        obstacleIds, hazardZone = spawn_obstacle(obstacle, obPos, perp, laneAngleDeg, laneHalfWidth, wallHeight)
+        ids.extend(obstacleIds)
+        if hazardZone is not None:
+            hazardZones.append(hazardZone)
 
     padRadius = hole["radius"] + 0.07
     cupCollision = p.createCollisionShape(p.GEOM_CYLINDER, radius=padRadius, height=0.002)
@@ -203,27 +228,33 @@ def build_hole_course(hole, holeIndex, teeXY, holeXY):
     # tinting the fairway texture (see above), not a standalone color; used
     # directly here it would render this pad as washed-out near-white.
     cupPadVisual = p.createVisualShape(p.GEOM_CYLINDER, radius=padRadius, length=0.002,
-                                        rgbaColor=[0.24, 0.46, 0.19, 1])
+                                        rgbaColor=palette.CUP_SURROUND_GREEN)
     ids.append(p.createMultiBody(baseMass=0, baseCollisionShapeIndex=cupCollision,
                                   baseVisualShapeIndex=cupPadVisual, basePosition=[holeXY[0], holeXY[1], 0.0015]))
 
-    cupVisual = p.createVisualShape(p.GEOM_CYLINDER, radius=hole["radius"], length=0.015, rgbaColor=[0.03, 0.03, 0.03, 1])
+    cupVisual = p.createVisualShape(p.GEOM_CYLINDER, radius=hole["radius"], length=0.015, rgbaColor=palette.CUP_BLACK)
     ids.append(p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=cupVisual,
                                   basePosition=[holeXY[0], holeXY[1], 0.008]))
-    poleVisual = p.createVisualShape(p.GEOM_CYLINDER, radius=0.006, length=0.35, rgbaColor=[0.9, 0.9, 0.9, 1])
+    poleVisual = p.createVisualShape(p.GEOM_CYLINDER, radius=0.006, length=0.35, rgbaColor=palette.FLAGPOLE_WHITE)
     ids.append(p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=poleVisual,
                                   basePosition=[holeXY[0], holeXY[1], 0.175]))
-    flagVisual = p.createVisualShape(p.GEOM_BOX, halfExtents=[0.05, 0.002, 0.03], rgbaColor=[0.85, 0.1, 0.1, 1])
+    flagVisual = p.createVisualShape(p.GEOM_BOX, halfExtents=[0.05, 0.002, 0.03], rgbaColor=palette.FLAG_RED)
     ids.append(p.createMultiBody(baseMass=0, baseCollisionShapeIndex=-1, baseVisualShapeIndex=flagVisual,
                                   basePosition=[holeXY[0] + 0.05, holeXY[1], 0.32]))
 
-    teePadRadius = 0.14
-    teeCollision = p.createCollisionShape(p.GEOM_CYLINDER, radius=teePadRadius, height=0.002)
-    teeVisual = p.createVisualShape(p.GEOM_CYLINDER, radius=teePadRadius, length=0.002, rgbaColor=[0.75, 0.7, 0.55, 1])
+    # A darker-green square tee box, not the round beige pad this used to
+    # be -- the beige read as a sand patch at a glance (fair confusion,
+    # since "sand" elsewhere in this file really is a similar tan/beige),
+    # and a square tee box is also just the more recognizable real-golf
+    # shape for "this is where you start."
+    teePadHalfExtent = 0.14
+    teeCollision = p.createCollisionShape(p.GEOM_BOX, halfExtents=[teePadHalfExtent, teePadHalfExtent, 0.001])
+    teeVisual = p.createVisualShape(p.GEOM_BOX, halfExtents=[teePadHalfExtent, teePadHalfExtent, 0.001],
+                                     rgbaColor=palette.TEE_GREEN)
     ids.append(p.createMultiBody(baseMass=0, baseCollisionShapeIndex=teeCollision,
                                   baseVisualShapeIndex=teeVisual, basePosition=[teeXY[0], teeXY[1], 0.0015]))
 
-    return ids
+    return ids, hazardZones
 
 
 def teardown_course(bodyIds, textIds):
