@@ -1,0 +1,193 @@
+/**
+ * The golf ball -- spawning, sink detection, speed helper. Ports
+ * robo_putt/ball.py's spawn_ball/is_sunk/ball_speed/distance_xy.
+ *
+ * Physics constants below are Rapier-specific, re-measured empirically
+ * against Rapier's own solver (scripts/calibrate-ball.mjs) rather than
+ * copied from ball.py's Bullet-tuned values -- confirmed directly (not
+ * assumed) that Bullet and Rapier resolve contacts differently enough
+ * that the same numbers don't transfer: Bullet has a distinct
+ * rollingFriction parameter doing a lot of the deceleration work at a
+ * gentle 0.12 linearDamping; Rapier has no equivalent, so a real rolling
+ * sphere barely decelerates from friction alone once it's rolling
+ * without slipping (physically correct, just not a *playable putt*).
+ * linearDamping=1.5 is what actually reproduces a "gentle putt, stops in
+ * a few meters" feel here -- found via calibrate-ball.mjs's sweep
+ * (0.4 -> travels 10+m and never stops within 12s; 1.5 -> a sane
+ * 0.3-3.3m range across realistic launch speeds), same empirical
+ * methodology ball.py's own docstring describes for its numbers, just
+ * pointed at this engine instead. Verified: distance scales with launch
+ * speed, a wall gives a real rebound that scales with impact force
+ * (not "dead" against it), and a hole placed at a measured stop point
+ * actually registers as sunk -- see calibrate-ball.mjs's own output.
+ */
+import * as THREE from 'three';
+import RAPIER from '@dimforge/rapier3d-compat';
+import { trackBody } from './physics';
+import { BALL_RADIUS } from './course';
+
+export const BALL_FRICTION = 0.3;
+export const BALL_RESTITUTION = 0.7;
+export const BALL_LINEAR_DAMPING = 1.5;
+
+const BALL_MATERIAL = new THREE.MeshStandardMaterial({ color: 0xf4f4f0, roughness: 0.35, metalness: 0.05 });
+
+export interface Ball {
+  body: RAPIER.RigidBody;
+  mesh: THREE.Mesh;
+}
+
+export function spawnBall(world: RAPIER.World, scene: THREE.Scene, x: number, z: number): Ball {
+  const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
+    .setTranslation(x, BALL_RADIUS, z)
+    .setLinearDamping(BALL_LINEAR_DAMPING)
+    .setCcdEnabled(true); // a fast launch shouldn't tunnel through a thin wall between physics steps
+  const body = world.createRigidBody(bodyDesc);
+
+  const colliderDesc = RAPIER.ColliderDesc.ball(BALL_RADIUS)
+    .setFriction(BALL_FRICTION)
+    .setRestitution(BALL_RESTITUTION)
+    .setDensity(1.2); // ~a real golf ball's density relative to its size; mass itself isn't tuned against anything
+
+  world.createCollider(colliderDesc, body);
+
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(BALL_RADIUS, 24, 16), BALL_MATERIAL);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  trackBody(body, mesh);
+
+  return { body, mesh };
+}
+
+export function ballSpeed(body: RAPIER.RigidBody): number {
+  const v = body.linvel();
+  return Math.hypot(v.x, v.z);
+}
+
+export function distanceXY(ax: number, ay: number, bx: number, by: number): number {
+  return Math.hypot(ax - bx, ay - by);
+}
+
+/** Direct port of ball.py's is_sunk -- same generous speedLimit=1.5
+ * reasoning (a moderate-speed crossing sinks immediately, a ball still
+ * screaming through at full launch speed skips over it). ballXZ is the
+ * ball's (x, z) position; holeXY is the hole's stored (x, y) layout
+ * coordinate, which maps onto the same (x, z) ground plane -- see
+ * course.ts's module docstring. */
+export function isSunk(
+  ballX: number,
+  ballZ: number,
+  holeXY: [number, number],
+  holeRadius: number,
+  speed: number,
+  speedLimit = 1.5,
+): boolean {
+  return distanceXY(ballX, ballZ, holeXY[0], holeXY[1]) < holeRadius && speed < speedLimit;
+}
+
+// --- power -> launch speed (M4) ----------------------------------------
+// Same design as ball.py: distance (not speed) is linear in power, since
+// distance is what the player actually perceives/controls for and speed-
+// to-distance isn't linear once damping is involved -- speed is derived
+// from the target distance via piecewise-linear interpolation over a
+// measured table. This table is freshly measured against Rapier's own
+// solver (scripts/calibrate-ball.mjs's sweep), NOT copied from ball.py's
+// Bullet-calibrated numbers -- confirmed elsewhere in this project that
+// the two engines' damping models don't transfer.
+export const MIN_PUTT_SPEED = 0.15; // rolls ~0.065m -- a genuinely gentle tap
+export const MAX_PUTT_SPEED = 3.6; // rolls ~2.36m -- clears hole 1's 2.2m with real margin
+
+const _SPEED_TO_DISTANCE: [number, number][] = [
+  [0.15, 0.0649], [0.25, 0.1283], [0.4, 0.2249], [0.6, 0.3554], [0.8, 0.4869],
+  [1.0, 0.6191], [1.3, 0.8186], [1.6, 1.0186], [2.0, 1.286], [2.4, 1.5539],
+  [2.8, 1.8222], [3.2, 2.0907], [3.6, 2.3592], [4.0, 2.6275], [4.5, 2.9632], [5.0, 3.2988],
+];
+
+const _MIN_DISTANCE = _SPEED_TO_DISTANCE[0][1];
+const _MAX_DISTANCE = 2.3592; // matches the 3.6 m/s entry -- MAX_PUTT_SPEED's calibrated distance
+
+function distanceToSpeed(targetDistance: number): number {
+  const table = _SPEED_TO_DISTANCE;
+  if (targetDistance <= table[0][1]) return table[0][0];
+  if (targetDistance >= table[table.length - 1][1]) return table[table.length - 1][0];
+  for (let i = 0; i < table.length - 1; i++) {
+    const [v0, d0] = table[i];
+    const [v1, d1] = table[i + 1];
+    if (targetDistance >= d0 && targetDistance <= d1) {
+      const t = (targetDistance - d0) / (d1 - d0);
+      return v0 + t * (v1 - v0);
+    }
+  }
+  return table[table.length - 1][0]; // unreachable given the bounds checks above
+}
+
+export function powerToDistance(power: number): number {
+  power = Math.max(0, Math.min(1, power));
+  return _MIN_DISTANCE + power * (_MAX_DISTANCE - _MIN_DISTANCE);
+}
+
+export function powerToSpeed(power: number): number {
+  return distanceToSpeed(powerToDistance(power));
+}
+
+/** Direct port of ball.py's power_color -- green (soft) -> yellow (medium)
+ * -> red (max power), so the indicator communicates "how hard" at a
+ * glance. Returns a THREE.Color, usable directly as a line/material color. */
+export function powerColor(power: number): THREE.Color {
+  let r: number, g: number, b: number;
+  if (power < 0.5) {
+    const t = power / 0.5;
+    r = 0.2 + 0.8 * t;
+    g = 0.75;
+    b = 0.2;
+  } else {
+    const t = (power - 0.5) / 0.5;
+    r = 1.0;
+    g = 0.75 - 0.6 * t;
+    b = 0.2 - 0.05 * t;
+  }
+  return new THREE.Color(r, g, b);
+}
+
+// --- sink animation (M4) -------------------------------------------
+// Direct port of ball.py's animate_ball_sink: eases to the cup center
+// over the first half, then accelerates downward (t^2) the second half,
+// instead of freezing in place the instant isSunk triggers. Overrides the
+// ball's position directly each frame (same as Python's
+// resetBasePositionAndOrientation on a still-dynamic body) rather than
+// changing its body type -- zeroing velocity first so physics doesn't
+// fight the override.
+const SINK_DURATION = 0.55; // seconds, real-time-equivalent of animate_ball_sink's steps=40 at dt=1/240 (~0.17s)
+                              // felt too quick once actually watched playing -- lengthened for a clearer beat
+const SINK_DROP_DEPTH = -0.12;
+
+export function sinkBall(ball: Ball, holeXY: [number, number], onDone: () => void) {
+  const start = ball.body.translation();
+  const startPos: [number, number, number] = [start.x, start.y, start.z];
+  ball.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
+  ball.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
+
+  let elapsed = 0;
+  let lastTime = performance.now();
+
+  function step() {
+    const now = performance.now();
+    elapsed += (now - lastTime) / 1000;
+    lastTime = now;
+    const t = Math.min(elapsed / SINK_DURATION, 1);
+    const centerT = Math.min(t * 2.0, 1.0);
+    const fallT = Math.max(0.0, t * 2.0 - 1.0) ** 2;
+    const x = startPos[0] + (holeXY[0] - startPos[0]) * centerT;
+    const z = startPos[2] + (holeXY[1] - startPos[2]) * centerT;
+    const y = startPos[1] + (SINK_DROP_DEPTH - startPos[1]) * fallT;
+    ball.body.setTranslation({ x, y, z }, true);
+
+    if (t < 1) {
+      requestAnimationFrame(step);
+    } else {
+      onDone();
+    }
+  }
+  requestAnimationFrame(step);
+}

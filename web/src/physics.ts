@@ -1,0 +1,82 @@
+/**
+ * Rapier world setup + the render-sync glue between physics bodies and
+ * their Three.js meshes. Both Rapier and Three.js are Y-up/right-handed
+ * (unlike the URDF's Z-up, which main.ts has to rotate for) -- so a
+ * rigid body's translation/rotation maps onto an Object3D's
+ * position/quaternion with no conversion at all, just a direct copy.
+ */
+import * as THREE from 'three';
+import RAPIER from '@dimforge/rapier3d-compat';
+
+export { RAPIER };
+
+let initialized = false;
+
+/** Call once, before creating any world/bodies -- loads Rapier's WASM. */
+export async function initPhysics(): Promise<void> {
+  if (!initialized) {
+    await RAPIER.init();
+    initialized = true;
+  }
+}
+
+export const TIMESTEP = 1 / 240; // matches arm/simulation.py's setTimeStep AND scripts/calibrate-ball.mjs
+
+export function createWorld(): RAPIER.World {
+  // Same magnitude as arm/simulation.py's setGravity(0, 0, -9.8) -- just
+  // pointed down Y instead of Z, matching this engine's up axis.
+  const world = new RAPIER.World({ x: 0, y: -9.8, z: 0 });
+  // Explicit, not left at Rapier's own default -- confirmed directly (a
+  // real bug, not a guess) that leaving this unset made the ball travel
+  // noticeably *less* far than calibrate-ball.mjs measured for the same
+  // launch speed/constants: a coarser default timestep loses more energy
+  // to numerical damping per step than the 1/240 the calibration script
+  // explicitly used, so the two were quietly simulating different physics
+  // even with identical friction/restitution/linearDamping values.
+  world.timestep = TIMESTEP;
+  return world;
+}
+
+// TIMESTEP (1/240s) is finer than a ~60fps requestAnimationFrame interval
+// (~1/60s), so a single world.step() per rendered frame would only ever
+// advance 1/240s of simulated time per ~1/60s of real time -- everything
+// would visibly run at roughly quarter speed. This accumulator is the
+// standard fixed-timestep fix: step() as many whole TIMESTEP chunks as
+// the real elapsed time actually covers (capped so a stalled tab/slow
+// frame can't spiral into an ever-growing catch-up loop), carrying any
+// leftover fraction over to the next frame instead of dropping it.
+let accumulator = 0;
+const MAX_STEPS_PER_FRAME = 8;
+
+export function stepWorld(world: RAPIER.World, deltaSeconds: number) {
+  accumulator += deltaSeconds;
+  let steps = 0;
+  while (accumulator >= TIMESTEP && steps < MAX_STEPS_PER_FRAME) {
+    world.step();
+    accumulator -= TIMESTEP;
+    steps++;
+  }
+}
+
+interface SyncedBody {
+  body: RAPIER.RigidBody;
+  mesh: THREE.Object3D;
+}
+
+const synced: SyncedBody[] = [];
+
+/** Registers a dynamic body to have its mesh follow it every frame --
+ * static bodies (the course geometry) never move, so there's no reason
+ * to pay for tracking those. */
+export function trackBody(body: RAPIER.RigidBody, mesh: THREE.Object3D) {
+  synced.push({ body, mesh });
+}
+
+export function syncMeshes() {
+  for (const { body, mesh } of synced) {
+    const t = body.translation();
+    const r = body.rotation();
+    mesh.position.set(t.x, t.y, t.z);
+    mesh.quaternion.set(r.x, r.y, r.z, r.w);
+  }
+}
