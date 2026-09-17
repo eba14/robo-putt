@@ -1,18 +1,22 @@
 /**
- * Key state tracking + the aim -> power -> swing -> settle round flow --
- * direct adaptation of game.py's aim_phase/power_phase/attempt_hole, but
- * event-driven (a per-frame `update(dt)` state machine) instead of
- * Python's blocking while-loops, since JS can't block the main thread the
- * way a synchronous simulation loop can.
+ * Key state tracking + the aim -> power -> swing -> settle -> (next hole)
+ * round flow -- direct adaptation of game.py's aim_phase/power_phase/
+ * attempt_hole/run_golf_round, but event-driven (a per-frame `update(dt)`
+ * state machine) instead of Python's blocking while-loops, since JS can't
+ * block the main thread the way a synchronous simulation loop can.
  */
+import * as THREE from 'three';
+import RAPIER from '@dimforge/rapier3d-compat';
 import type { URDFRobot } from 'urdf-loader';
 
-import type { Hole, BuiltHole } from './course';
-import { BALL_RADIUS } from './course';
-import { type Ball, ballSpeed, isSunk, powerToDistance, powerToSpeed, powerColor, sinkBall } from './ball';
-import { SwingController, positionStance } from './swing';
+import { type Hole, type BuiltHole, HOLES, STAGE_TEE_XY, BALL_SPAWN_Y, buildHole, teardownHole } from './course';
+import {
+  type Ball, ballSpeed, isSunk, powerToDistance, powerToSpeed, powerColor, sinkBall, applySandEffect,
+} from './ball';
+import { SwingController, positionStance, computeStanceTransform } from './swing';
 import { HudPanel } from './hud';
 import { AimVisuals } from './aimline';
+import { type ScoreData, loadScores, saveScores, updateHoleIfBetter } from './scores';
 
 // --- key state -------------------------------------------------------
 // A held-keys set (for continuous adjustment) plus an edge-triggered
@@ -55,18 +59,37 @@ const POWER_MIN_RATE = 0.36; // /s
 const POWER_MAX_RATE = 2.88; // /s
 const POWER_RAMP = 2.304; // /s^2
 
-type Phase = 'aim' | 'power' | 'swinging' | 'settling' | 'sunk';
+const MAX_STROKES = 5; // matches game.py's MAX_STROKES -- gives up and moves on past this
+
+// How long the robot takes to glide from where it just putted from to its
+// next stance once the ball has settled -- an instant teleport there (the
+// deliberate M3 scope boundary at the time) read as the game freezing/
+// glitching rather than as a deliberate cut, per direct user feedback.
+// This isn't a real walk cycle (the KUKA arm is a fixed-base mount, not a
+// legged/wheeled robot -- there's nothing to animate legs-wise), just a
+// smooth eased glide of the whole base -- enough to read as "the robot is
+// moving to the ball," not "the game hung and then snapped."
+const MOVE_DURATION = 0.7; // seconds
+
+function smoothstep(t: number): number {
+  return t * t * (3 - 2 * t);
+}
+
+type Phase = 'aim' | 'power' | 'swinging' | 'settling' | 'moving' | 'sunk' | 'complete';
 
 export class RoundController {
   private phase: Phase = 'aim';
+  private world: RAPIER.World;
+  private scene: THREE.Scene;
   private robot: URDFRobot;
   private ball: Ball;
-  private built: BuiltHole;
-  private hole: Hole;
-  private teeXY: [number, number];
   private swing: SwingController;
   private hud: HudPanel;
   private aimVisuals: AimVisuals;
+
+  private holeIndex = 0;
+  private hole: Hole;
+  private built: BuiltHole;
 
   private ballXY: [number, number];
   private aimOffset = 0;
@@ -77,32 +100,57 @@ export class RoundController {
   private strokes = 0;
   private startTime = performance.now();
   private hasMoved = false;
+  private wasInSand = false;
+  private scoreData: ScoreData;
+
+  private moveElapsed = 0;
+  private moveFromPos = new THREE.Vector3();
+  private moveFromQuat = new THREE.Quaternion();
+  private moveToPos = new THREE.Vector3();
+  private moveToQuat = new THREE.Quaternion();
+
+  private onHoleReady?: (hole: Hole, built: BuiltHole) => void;
 
   constructor(
+    world: RAPIER.World,
+    scene: THREE.Scene,
     robot: URDFRobot,
     ball: Ball,
-    built: BuiltHole,
-    hole: Hole,
-    teeXY: [number, number],
     swing: SwingController,
     hud: HudPanel,
     aimVisuals: AimVisuals,
+    onHoleReady?: (hole: Hole, built: BuiltHole) => void,
   ) {
+    this.world = world;
+    this.scene = scene;
     this.robot = robot;
     this.ball = ball;
-    this.built = built;
-    this.hole = hole;
-    this.teeXY = teeXY;
     this.swing = swing;
     this.hud = hud;
     this.aimVisuals = aimVisuals;
-    this.ballXY = [...teeXY];
+    this.onHoleReady = onHoleReady;
+    this.scoreData = loadScores();
+
+    this.hole = HOLES[0];
+    this.built = buildHole(world, scene, this.hole, STAGE_TEE_XY);
+    this.ballXY = [...STAGE_TEE_XY];
+    this.onHoleReady?.(this.hole, this.built);
     this.enterAim();
   }
 
   update(dt: number) {
+    if (this.phase === 'complete') return;
+
     const elapsed = (performance.now() - this.startTime) / 1000;
-    this.hud.setHeader(this.hole.name, this.hole.difficulty, this.hole.par, this.strokes, elapsed);
+    const best = this.scoreData.holes[this.hole.name] ?? null;
+    this.hud.setHeader(
+      `Hole ${this.holeIndex + 1}/${HOLES.length}: ${this.hole.name}`,
+      this.hole.difficulty,
+      this.hole.par,
+      this.strokes,
+      elapsed,
+      best,
+    );
 
     switch (this.phase) {
       case 'aim':
@@ -117,6 +165,9 @@ export class RoundController {
         break;
       case 'settling':
         this.updateSettling();
+        break;
+      case 'moving':
+        this.updateMoving(dt);
         break;
       case 'sunk':
         break; // waiting on sinkBall's animation + banner timeout (see updateSettling) -- input ignored
@@ -201,35 +252,95 @@ export class RoundController {
     const speed = ballSpeed(this.ball.body);
     if (speed > 0.05) this.hasMoved = true;
 
+    this.wasInSand = applySandEffect(this.ball, pos.x, pos.z, this.built.hazardZones, this.wasInSand);
+
     if (isSunk(pos.x, pos.z, this.built.holeXY, this.built.radius, speed)) {
-      this.phase = 'sunk'; // input ignored until resetForNextAttempt below re-enters 'aim' --
+      this.phase = 'sunk'; // input ignored until advanceToNextHole below re-enters 'aim' --
                             // otherwise arrow keys would start moving the robot mid-celebration
+
+      const elapsed = (performance.now() - this.startTime) / 1000;
+      const wasNewBest =
+        !this.scoreData.holes[this.hole.name] || this.strokes < this.scoreData.holes[this.hole.name].bestStrokes;
+      this.scoreData = updateHoleIfBetter(this.scoreData, this.hole.name, this.strokes, elapsed);
+      saveScores(this.scoreData);
+
       sinkBall(this.ball, this.built.holeXY, () => {
-        this.hud.showBanner('SUNK!', '#4ade80');
+        this.hud.showBanner(wasNewBest ? 'SUNK! New best!' : 'SUNK!', '#4ade80');
         setTimeout(() => {
           this.hud.clearBanner();
-          this.resetForNextAttempt(true);
+          this.advanceToNextHole();
         }, 1200);
       });
       return;
     }
+
     if (this.hasMoved && speed < 0.05) {
-      this.resetForNextAttempt(false); // ball rests wherever it stopped -- same hole, next stroke from there
+      if (this.strokes >= MAX_STROKES) {
+        this.phase = 'sunk'; // reusing the same "input ignored, waiting on a timed banner" state
+        this.hud.showBanner('Gave up', '#f87171');
+        setTimeout(() => {
+          this.hud.clearBanner();
+          this.advanceToNextHole();
+        }, 1200);
+        return;
+      }
+      // Ball rests wherever it stopped -- same hole, next stroke from
+      // there, but glide the robot over to it first (see MOVE_DURATION).
+      this.enterMoving(pos.x, pos.z);
     }
   }
 
-  private resetForNextAttempt(fromTee: boolean) {
-    if (fromTee) {
-      this.ballXY = [...this.teeXY];
-      this.ball.body.setTranslation({ x: this.teeXY[0], y: BALL_RADIUS, z: this.teeXY[1] }, true);
-      this.ball.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
-      this.ball.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
-      this.strokes = 0;
-      this.startTime = performance.now();
-    } else {
-      const pos = this.ball.body.translation();
-      this.ballXY = [pos.x, pos.z];
+  private enterMoving(newBallX: number, newBallZ: number) {
+    this.phase = 'moving';
+    this.moveElapsed = 0;
+    this.moveFromPos.copy(this.robot.position);
+    this.moveFromQuat.copy(this.robot.quaternion);
+
+    this.ballXY = [newBallX, newBallZ];
+    // Glide toward the default stance (facing straight at the hole from
+    // the new ball position) -- the same starting orientation enterAim
+    // already assumes at aimOffset=0, so the glide's landing spot and
+    // aim's first frame agree with no visible pop.
+    const baseAngle = Math.atan2(
+      this.built.holeXY[1] - newBallZ,
+      this.built.holeXY[0] - newBallX,
+    );
+    const target = computeStanceTransform(newBallX, newBallZ, [Math.cos(baseAngle), Math.sin(baseAngle)]);
+    this.moveToPos.copy(target.position);
+    this.moveToQuat.copy(target.quaternion);
+  }
+
+  private updateMoving(dt: number) {
+    this.moveElapsed += dt;
+    const t = smoothstep(Math.min(this.moveElapsed / MOVE_DURATION, 1));
+    this.robot.position.lerpVectors(this.moveFromPos, this.moveToPos, t);
+    this.robot.quaternion.slerpQuaternions(this.moveFromQuat, this.moveToQuat, t);
+    if (this.moveElapsed >= MOVE_DURATION) this.enterAim();
+  }
+
+  private advanceToNextHole() {
+    teardownHole(this.world, this.scene, this.built);
+    this.holeIndex += 1;
+
+    if (this.holeIndex >= HOLES.length) {
+      this.phase = 'complete';
+      this.aimVisuals.hideAll();
+      this.hud.clearPrompt();
+      this.hud.clearPower();
+      this.hud.showBanner('Round complete!', '#ffdc5a');
+      return;
     }
+
+    this.hole = HOLES[this.holeIndex];
+    this.built = buildHole(this.world, this.scene, this.hole, STAGE_TEE_XY);
+    this.ballXY = [...STAGE_TEE_XY];
+    this.ball.body.setTranslation({ x: STAGE_TEE_XY[0], y: BALL_SPAWN_Y, z: STAGE_TEE_XY[1] }, true);
+    this.ball.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
+    this.ball.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
+    this.strokes = 0;
+    this.startTime = performance.now();
+    this.wasInSand = false;
+    this.onHoleReady?.(this.hole, this.built);
     this.enterAim();
   }
 }

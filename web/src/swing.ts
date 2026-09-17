@@ -50,7 +50,6 @@ export const STANCE_DISTANCE = 0.5;
 export const BASE_HEIGHT = SWING_DATA.stance.position[2];
 
 const _tiltQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
-const _yawQuat = new THREE.Quaternion();
 
 /**
  * Repositions the robot's root to STANCE_DISTANCE behind (ballX, ballY),
@@ -69,19 +68,42 @@ const _yawQuat = new THREE.Quaternion();
  * p.multiplyTransforms, here via THREE.Quaternion.multiply -- same
  * "apply local rotation first, world rotation second" idea either way).
  */
+/** Pure version of positionStance -- computes the transform without
+ * touching the robot, for input.ts's between-strokes glide (RoundController
+ * needs a *target* to tween toward before the robot is actually there). */
+export function computeStanceTransform(
+  ballX: number,
+  ballY: number,
+  direction: [number, number],
+): { position: THREE.Vector3; quaternion: THREE.Quaternion } {
+  const yaw = Math.atan2(direction[1], direction[0]);
+  const stanceX = ballX - STANCE_DISTANCE * direction[0];
+  const stanceZ = ballY - STANCE_DISTANCE * direction[1]; // Python's y -> Three's z
+  const position = new THREE.Vector3(stanceX, BASE_HEIGHT, stanceZ);
+
+  // Negated for the same reason geometry.ts's yawQuaternion negates it: a
+  // "textbook" +yaw rotation around +Y does not send the robot's forward
+  // axis to world (cos(yaw), sin(yaw)) -- confirmed directly (not assumed)
+  // by tracing the putter's actual swing path through a real putt: without
+  // this negation the arm swung toward (cos, -sin) -- the mirror image of
+  // `direction`, i.e. visibly the opposite/reverse side from wherever the
+  // ball was actually about to launch (set independently in input.ts, so
+  // the ball itself always flew the right way -- only the arm's own
+  // swing motion was backwards).
+  const yawQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), -yaw);
+  const quaternion = yawQuat.multiply(_tiltQuat);
+  return { position, quaternion };
+}
+
 export function positionStance(
   robot: URDFRobot,
   ballX: number,
   ballY: number,
   direction: [number, number],
 ) {
-  const yaw = Math.atan2(direction[1], direction[0]);
-  const stanceX = ballX - STANCE_DISTANCE * direction[0];
-  const stanceZ = ballY - STANCE_DISTANCE * direction[1]; // Python's y -> Three's z
-  robot.position.set(stanceX, BASE_HEIGHT, stanceZ);
-
-  _yawQuat.setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
-  robot.quaternion.copy(_yawQuat.multiply(_tiltQuat));
+  const { position, quaternion } = computeStanceTransform(ballX, ballY, direction);
+  robot.position.copy(position);
+  robot.quaternion.copy(quaternion);
 }
 
 type Phase = 'idle' | 'backswing' | 'pause' | 'approach' | 'follow' | 'returning';

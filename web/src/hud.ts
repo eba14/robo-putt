@@ -7,6 +7,7 @@
  * of that applies -- one window, real fonts, real CSS layout.
  */
 import type { Color } from 'three';
+import type { HoleBest } from './scores';
 
 export class HudPanel {
   private headerEl: HTMLElement;
@@ -48,14 +49,25 @@ export class HudPanel {
     this.clearBanner();
   }
 
-  setHeader(name: string, difficulty: string, par: number, strokes: number, elapsedSeconds: number) {
+  setHeader(
+    name: string,
+    difficulty: string,
+    par: number,
+    strokes: number,
+    elapsedSeconds: number,
+    best: HoleBest | null,
+  ) {
     const minutes = Math.floor(elapsedSeconds / 60);
     const seconds = Math.floor(elapsedSeconds % 60)
       .toString()
       .padStart(2, '0');
+    const bestLine = best
+      ? `Best: ${best.bestStrokes} strokes / ${best.bestTime.toFixed(1)}s`
+      : 'Best: --';
     this.headerEl.innerHTML =
       `<div class="hud-title">${name} (${difficulty}) &ndash; Par ${par}</div>` +
-      `<div>Strokes: ${strokes}&nbsp;&nbsp;&nbsp;Time: ${minutes}:${seconds}</div>`;
+      `<div>Strokes: ${strokes}&nbsp;&nbsp;&nbsp;Time: ${minutes}:${seconds}</div>` +
+      `<div class="hud-best">${bestLine}</div>`;
   }
 
   setPrompt(text: string) {

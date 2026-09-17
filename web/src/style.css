@@ -60,6 +60,12 @@ canvas {
   margin-bottom: 2px;
 }
 
+.hud-best {
+  color: #9db09a;
+  font-size: 12px;
+  margin-top: 2px;
+}
+
 .hud-prompt {
   min-height: 20px;
   color: #f0f0eb;
@@ -84,6 +90,18 @@ canvas {
   margin-top: 4px;
   font-size: 12px;
   color: #cfd6c8;
+}
+
+#camera-hint {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  padding: 6px 12px;
+  font: 12px system-ui, sans-serif;
+  color: rgba(240, 240, 235, 0.75);
+  background: rgba(18, 24, 18, 0.5);
+  border-radius: 6px;
+  pointer-events: none;
 }
 
 #hud-banner {

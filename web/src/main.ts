@@ -9,15 +9,15 @@
  * (swing.ts's positionStance) -- the same baked keyframes work for any
  * direction since they're relative joint angles, not world-absolute.
  *
- * The Python/PyBullet version (../arm, ../robo_putt) stays as-is and still
- * runs -- this is a from-scratch rewrite in a real game-engine rendering
- * pipeline, not a port. PyBullet's GUI has no PBR materials, dynamic
- * lighting, or post-processing to reach for (confirmed by introspecting
- * its debug-visualizer API), which is the actual reason the old version
- * read as flat/dated no matter how the scene was composed. Everything
- * below -- shadow-mapped lighting, real roughness/metalness materials,
- * ACES tone mapping -- is the category of thing that was simply
- * unavailable before.
+ * This started as a from-scratch rewrite of an earlier PyBullet version of
+ * the same game, in a real game-engine rendering pipeline rather than a
+ * physics debug visualizer -- PyBullet's GUI had no PBR materials, dynamic
+ * lighting, or post-processing to reach for, which was the actual reason
+ * that version read as flat/dated no matter how the scene was composed.
+ * The Python implementation has since been removed from this repo
+ * (this Three.js version is the real, actively developed game now); the
+ * comments throughout this codebase that compare against "the Python
+ * version" are describing the design lineage, not a still-present sibling.
  *
  * The robot itself is the REAL KUKA iiwa asset, not a placeholder: the
  * exact meshes PyBullet was already rendering (pybullet_data/kuka_iiwa/
@@ -30,17 +30,19 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { MTLLoader } from 'three/examples/jsm/loaders/MTLLoader.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import URDFLoader from 'urdf-loader';
 import type { URDFRobot } from 'urdf-loader';
 
 import { initPhysics, createWorld, syncMeshes, stepWorld } from './physics';
-import { HOLES, STAGE_TEE_XY, buildHole } from './course';
+import { HOLES, STAGE_TEE_XY, holeWorldPosition, cameraFraming } from './course';
 import { spawnBall } from './ball';
 import { SwingController, positionStance } from './swing';
 import { attachPutter } from './putter';
 import { HudPanel } from './hud';
 import { AimVisuals } from './aimline';
 import { RoundController } from './input';
+import { makeRoughTexture } from './textures';
 
 import './style.css';
 
@@ -70,6 +72,18 @@ const scene = new THREE.Scene();
 // rather than "a color swatch behind the model."
 scene.background = makeSkyGradient('#bfe3ff', '#eaf6ff');
 scene.fog = new THREE.Fog(0xdcefff, 12, 40);
+
+// A real (if generic) environment map -- every MeshStandardMaterial in
+// this scene has some metalness/roughness, but with nothing to actually
+// reflect they just read as flat-lit plastic, no matter how good the
+// direct lighting is. A cheap prebaked "room" HDRI-equivalent (baked once
+// via PMREM, not sampled live) gives every surface a real sense of
+// surroundings -- the putter, the robot's white/orange shell, the water,
+// all pick up soft reflected highlights instead of looking like a solid
+// flat color under a spotlight.
+const pmremGenerator = new THREE.PMREMGenerator(renderer);
+scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+pmremGenerator.dispose();
 
 function makeSkyGradient(top: string, bottom: string): THREE.CanvasTexture {
   const size = 256;
@@ -103,10 +117,20 @@ const controls = new OrbitControls(camera, renderer.domElement);
 controls.target.set(1.5, 0.1, 0);
 controls.enableDamping = true;
 controls.dampingFactor = 0.08;
-controls.minDistance = 0.4;
-controls.maxDistance = 10;
+controls.enableZoom = true; // scroll / pinch
+controls.enablePan = true; // right-drag / two-finger drag
+controls.minDistance = 0.2;
+controls.maxDistance = 20; // the longest hole (The Gauntlet, 5.2m) needs real room to zoom out
 controls.maxPolarAngle = Math.PI * 0.49; // stop just short of going under the ground plane
 controls.update();
+
+// A small, always-present reminder that the camera is fully steerable --
+// the default view re-frames each hole (see the RoundController callback
+// below), but the player can still freely look around from there.
+const cameraHint = document.createElement('div');
+cameraHint.id = 'camera-hint';
+cameraHint.textContent = 'Drag to orbit · Scroll to zoom · Right-drag to pan';
+app.appendChild(cameraHint);
 
 // --- lighting ------------------------------------------------------
 // Two real, dynamic light sources -- a shadow-casting "sun" plus a sky/
@@ -127,9 +151,11 @@ scene.add(sun);
 const sky = new THREE.HemisphereLight(0xcfe8ff, 0x3a4a2e, 0.9);
 scene.add(sky);
 
-// --- ground ---------------------------------------------------------
+// --- ground -- a darker, clumpier "rough" (see textures.ts), replacing
+// the earlier flat fill, mirroring generate_textures.py's rough_grass.png
+// as the always-present backdrop distinct from each hole's own fairway.
 const groundMaterial = new THREE.MeshStandardMaterial({
-  color: 0x3f7d3a,
+  map: makeRoughTexture(),
   roughness: 0.95,
   metalness: 0.0,
 });
@@ -245,11 +271,12 @@ statusEl.id = 'status';
 statusEl.textContent = 'Loading KUKA iiwa...';
 app.appendChild(statusEl);
 
-// --- physics + one hole's course + the ball ---------------------------
-// M2/M3/M4 scope: only HOLES[0] gets built (see course.ts's module docstring).
+// --- physics + the ball -------------------------------------------
+// Course building for all 6 holes (and tearing down between them) is
+// owned by input.ts's RoundController now (M6) -- it builds hole 1 itself
+// in its constructor below, so main.ts only needs physics + the ball.
 await initPhysics();
 const world = createWorld();
-const built = buildHole(world, scene, HOLES[0], STAGE_TEE_XY);
 const ball = spawnBall(world, scene, STAGE_TEE_XY[0], STAGE_TEE_XY[1]);
 
 // Robot loaded via awaited loadAsync (not the M1-M3 fire-and-forget
@@ -271,16 +298,28 @@ scene.add(robot);
 statusEl.remove();
 
 const swing = new SwingController(robot); // also sets the real baked rest pose
-// Face the hole by default before the player has touched anything --
+// Face hole 1 by default before the player has touched anything --
 // input.ts's RoundController re-does this live every aim-phase frame;
 // this is just so the very first rendered frame already matches that
 // default instead of momentarily showing the raw bake orientation.
-const toHole = Math.atan2(built.holeXY[1] - STAGE_TEE_XY[1], built.holeXY[0] - STAGE_TEE_XY[0]);
+const firstHoleXY = holeWorldPosition(HOLES[0], STAGE_TEE_XY);
+const toHole = Math.atan2(firstHoleXY[1] - STAGE_TEE_XY[1], firstHoleXY[0] - STAGE_TEE_XY[0]);
 positionStance(robot, STAGE_TEE_XY[0], STAGE_TEE_XY[1], [Math.cos(toHole), Math.sin(toHole)]);
 
 const hud = new HudPanel(app);
 const aimVisuals = new AimVisuals(scene);
-const round = new RoundController(robot, ball, built, HOLES[0], STAGE_TEE_XY, swing, hud, aimVisuals);
+// Re-frame the camera + orbit target to fit whichever hole is now active
+// -- called once at construction and again after every hole transition.
+// Without this the camera stayed frozen on hole 1's framing all round,
+// which made every later hole hard to even look at properly (on top of a
+// separate, now-fixed geometry bug -- see geometry.ts's yawQuaternion --
+// that had actually misoriented every angled hole's fairway/walls).
+const round = new RoundController(world, scene, robot, ball, swing, hud, aimVisuals, (hole, built) => {
+  const frame = cameraFraming(hole, built.teeXY);
+  camera.position.set(...frame.position);
+  controls.target.set(...frame.target);
+  controls.update();
+});
 
 // --- resize + render loop --------------------------------------------
 window.addEventListener('resize', () => {

@@ -24,7 +24,7 @@
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { trackBody } from './physics';
-import { BALL_RADIUS } from './course';
+import { BALL_RADIUS, BALL_SPAWN_Y } from './course';
 
 export const BALL_FRICTION = 0.3;
 export const BALL_RESTITUTION = 0.7;
@@ -34,12 +34,13 @@ const BALL_MATERIAL = new THREE.MeshStandardMaterial({ color: 0xf4f4f0, roughnes
 
 export interface Ball {
   body: RAPIER.RigidBody;
+  collider: RAPIER.Collider;
   mesh: THREE.Mesh;
 }
 
 export function spawnBall(world: RAPIER.World, scene: THREE.Scene, x: number, z: number): Ball {
   const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
-    .setTranslation(x, BALL_RADIUS, z)
+    .setTranslation(x, BALL_SPAWN_Y, z)
     .setLinearDamping(BALL_LINEAR_DAMPING)
     .setCcdEnabled(true); // a fast launch shouldn't tunnel through a thin wall between physics steps
   const body = world.createRigidBody(bodyDesc);
@@ -49,7 +50,7 @@ export function spawnBall(world: RAPIER.World, scene: THREE.Scene, x: number, z:
     .setRestitution(BALL_RESTITUTION)
     .setDensity(1.2); // ~a real golf ball's density relative to its size; mass itself isn't tuned against anything
 
-  world.createCollider(colliderDesc, body);
+  const collider = world.createCollider(colliderDesc, body);
 
   const mesh = new THREE.Mesh(new THREE.SphereGeometry(BALL_RADIUS, 24, 16), BALL_MATERIAL);
   mesh.castShadow = true;
@@ -57,7 +58,7 @@ export function spawnBall(world: RAPIER.World, scene: THREE.Scene, x: number, z:
   scene.add(mesh);
   trackBody(body, mesh);
 
-  return { body, mesh };
+  return { body, collider, mesh };
 }
 
 export function ballSpeed(body: RAPIER.RigidBody): number {
@@ -84,6 +85,36 @@ export function isSunk(
   speedLimit = 1.5,
 ): boolean {
   return distanceXY(ballX, ballZ, holeXY[0], holeXY[1]) < holeRadius && speed < speedLimit;
+}
+
+// --- sand (M6) --------------------------------------------------------
+// Direct port of ball.py's apply_sand_effect: edge-triggered (same
+// pattern as this project's wall-bank checks elsewhere), raises
+// friction/damping on entry, restores on exit. Ratio scaled to this
+// project's already-higher Rapier baseline rather than copied verbatim
+// from ball.py's Bullet numbers (0.12 -> 0.6 there is 5x; applied to
+// BALL_LINEAR_DAMPING=1.5 here that's ~7.5) -- same "port the design,
+// re-derive the numbers for this engine" rule BALL_LINEAR_DAMPING itself
+// was established under back in M2.
+const SAND_FRICTION = 0.6;
+const SAND_LINEAR_DAMPING = 7.5;
+
+export function applySandEffect(
+  ball: Ball,
+  ballX: number,
+  ballZ: number,
+  hazardZones: { center: [number, number]; radius: number }[],
+  wasInSand: boolean,
+): boolean {
+  const isInSand = hazardZones.some((zone) => distanceXY(ballX, ballZ, zone.center[0], zone.center[1]) < zone.radius);
+  if (isInSand && !wasInSand) {
+    ball.collider.setFriction(SAND_FRICTION);
+    ball.body.setLinearDamping(SAND_LINEAR_DAMPING);
+  } else if (wasInSand && !isInSand) {
+    ball.collider.setFriction(BALL_FRICTION);
+    ball.body.setLinearDamping(BALL_LINEAR_DAMPING);
+  }
+  return isInSand;
 }
 
 // --- power -> launch speed (M4) ----------------------------------------
