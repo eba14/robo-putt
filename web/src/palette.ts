@@ -17,5 +17,5 @@ export const RAMP_STONE = 0x8e8c7a;
 export const WINDMILL_POST_GRAY = 0x808080;
 export const WINDMILL_BLADE_RED = 0xcc4740;
 
-export const WATER_BLUE = 0x336b8f;
+export const WATER_BLUE = 0x2f9bc9; // a bright tropical turquoise, not a dark navy
 export const SHORE_ROCK = 0x706654;

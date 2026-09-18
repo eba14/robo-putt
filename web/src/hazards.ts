@@ -20,6 +20,7 @@ import RAPIER from '@dimforge/rapier3d-compat';
 
 import * as palette from './palette';
 import { type CleanupHandle, yawQuaternion, addStaticBox, FAIRWAY_TOP_Y } from './geometry';
+import { trackBody } from './physics';
 import type { Obstacle } from './course';
 
 export const MIN_OBSTACLE_GAP = 0.13; // meters -- guaranteed clear width on the open side of every obstacle
@@ -61,12 +62,122 @@ const SAND_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.SAND_TAN, 
 const RAMP_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.RAMP_STONE, roughness: 0.75, side: THREE.DoubleSide });
 const WINDMILL_POST_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WINDMILL_POST_GRAY, roughness: 0.5, metalness: 0.4 });
 const WINDMILL_BLADE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WINDMILL_BLADE_RED, roughness: 0.6 });
-// Lower roughness/higher metalness than before -- with a real environment
-// map now in the scene (see main.ts) this actually shows a soft sky
-// reflection across the surface instead of reading as a flat blue plane.
-const WATER_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WATER_BLUE, roughness: 0.12, metalness: 0.3 });
 const SHORE_ROCK_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.SHORE_ROCK, roughness: 0.9 });
 const WALL_OBSTACLE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WOOD_RAIL, roughness: 0.8 });
+
+/**
+ * Real animated water, not a flat static plane -- a hand-rolled
+ * ShaderMaterial (no external normal-map texture, same "procedural, not
+ * downloaded" stance as textures.ts) that displaces vertices with a few
+ * overlapping sine waves, derives an approximate normal from those waves
+ * via finite differences so the ripples actually catch light, and adds a
+ * fresnel rim (brighter at grazing angles, the classic "shiny water"
+ * look) plus a wave-height-linked color shift standing in for shallow/
+ * foam tinting. A perfectly flat, unlit blue box reads as a solid color
+ * swatch -- "a blue platform" -- regardless of how good the material's
+ * roughness/metalness numbers are; this is what actually reads as liquid.
+ */
+export function makeWaterMaterial(amplitudeScale = 1): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    uniforms: {
+      uTime: { value: 0 },
+      uDeepColor: { value: new THREE.Color(palette.WATER_BLUE) },
+      uSunDirection: { value: new THREE.Vector3(3, 5, 2).normalize() },
+      uSunColor: { value: new THREE.Color(0xfff4e0) },
+      // Only the small default (1) is height-budget-constrained (see the
+      // wave() comment below) -- a background lake with no fairway
+      // sitting a few millimeters above it can use a much larger, more
+      // visibly choppy amplitude instead, same shader either way.
+      uAmplitudeScale: { value: amplitudeScale },
+    },
+    vertexShader: `
+      uniform float uTime;
+      uniform float uAmplitudeScale;
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+
+      // Small absolute amplitude -- this water sits in a tight vertical
+      // gap between the always-present rough ground plane (y=0) and the
+      // fairway's own top surface (y=0.003, see geometry.ts's
+      // FAIRWAY_TOP_Y): confirmed directly (not assumed) that a larger,
+      // more dramatic wave amplitude pushed vertices below y=0 in patches,
+      // letting the opaque ground plane show through in an irregular,
+      // jittery blob pattern -- looked like ponds carved out of the grass
+      // at a glance, but was really a z-fighting artifact, not a wave.
+      // The shimmer here comes from the *normal* varying with the wave's
+      // slope (see the tangent/cross-product below), not from dramatic
+      // height -- keeps the surface safely inside its height budget while
+      // still catching light differently across the surface as it moves.
+      //
+      // Three sine waves traveling along three non-axis-aligned, non-
+      // multiple directions (not just local X and Y) -- confirmed directly
+      // that axis-aligned waves produce a visible grid/checkerboard moire
+      // pattern at this scale, which read as tiled artifice rather than
+      // choppy water; angled, non-resonant directions break that up into
+      // something organic-looking instead.
+      float wave(vec2 p, float t) {
+        float w = 0.0;
+        w += sin(dot(p, vec2(0.81, 0.59)) * 3.1 + t * 1.3) * 0.0005;
+        w += sin(dot(p, vec2(-0.42, 0.91)) * 4.6 - t * 0.9) * 0.0003;
+        w += sin(dot(p, vec2(0.35, -0.94)) * 5.7 + t * 1.7) * 0.0002;
+        return w * uAmplitudeScale;
+      }
+
+      void main() {
+        vec3 pos = position;
+        float h = wave(pos.xy, uTime);
+        pos.z += h;
+
+        float eps = 0.15;
+        float hX = wave(pos.xy + vec2(eps, 0.0), uTime);
+        float hY = wave(pos.xy + vec2(0.0, eps), uTime);
+        vec3 tangentX = vec3(eps, 0.0, hX - h);
+        vec3 tangentY = vec3(0.0, eps, hY - h);
+        vNormal = normalize(cross(tangentX, tangentY));
+
+        vec4 worldPos = modelMatrix * vec4(pos, 1.0);
+        vWorldPos = worldPos.xyz;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uDeepColor;
+      uniform vec3 uSunDirection;
+      uniform vec3 uSunColor;
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+
+      void main() {
+        vec3 normal = normalize(vNormal);
+        vec3 viewDir = normalize(cameraPosition - vWorldPos);
+        float fresnel = pow(1.0 - max(dot(normal, viewDir), 0.0), 3.0);
+        float diffuse = max(dot(normal, uSunDirection), 0.0);
+
+        // A gentle diffuse swing (not a hard color-category switch keyed
+        // off wave height, which -- confirmed directly -- produced the
+        // same tiled/checkerboard look as the axis-aligned waves did,
+        // since both were driven by the same underlying periodic
+        // function) -- smooth and continuous is what actually reads as
+        // liquid rather than patterned tile.
+        vec3 lit = uDeepColor * (0.95 + 0.35 * diffuse) + uSunColor * diffuse * 0.1;
+        vec3 finalColor = mix(lit, vec3(1.0), fresnel * 0.35);
+
+        // A tight, high-exponent specular sparkle -- confirmed the small
+        // wave amplitude needed to stay within this water's height budget
+        // (see the vertex shader's own comment) barely moves the diffuse
+        // term, but a sharp specular highlight is far more sensitive to
+        // small normal changes, so this is what actually reads as glinting
+        // sunlit ripples rather than a static tint.
+        vec3 halfDir = normalize(uSunDirection + viewDir);
+        float specular = pow(max(dot(normal, halfDir), 0.0), 140.0);
+        finalColor += uSunColor * specular * 0.9;
+
+        gl_FragColor = vec4(finalColor, 0.88);
+      }
+    `,
+  });
+}
 
 function spawnIsland(world: RAPIER.World, scene: THREE.Scene, position: [number, number], laneHalfWidth: number, requestedRadius: number): ObstacleResult {
   const radius = safeIslandRadius(requestedRadius, laneHalfWidth);
@@ -215,6 +326,16 @@ function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [numbe
   bladeMesh.position.set(position[0], bladeY, position[1]);
   bladeMesh.castShadow = true;
   scene.add(bladeMesh);
+  // The blade's Rapier body was spinning correctly the whole time (a
+  // physics-only bug would've meant the ball never actually saw a moving
+  // gap) -- but nothing was copying that rotation onto bladeMesh every
+  // frame. CleanupHandle's `body` field is only ever read by teardownHole
+  // (to remove it later); syncing a moving body's *visual* transform each
+  // frame is trackBody/syncMeshes' job specifically, and this call was
+  // simply missing. Confirmed directly (not assumed): without it the mesh
+  // sat frozen at its spawn pose forever while the invisible collider
+  // underneath it actually rotated.
+  trackBody(bladeBody, bladeMesh);
 
   return { handles: [{ body: postBody, mesh: postMesh }, { body: bladeBody, mesh: bladeMesh }] };
 }
@@ -278,8 +399,15 @@ export function spawnWaterSurround(
 ): CleanupHandle[] {
   const handles: CleanupHandle[] = [];
   const coverage = laneLength / 2 + 1.8;
-  const waterMesh = new THREE.Mesh(new THREE.BoxGeometry(coverage * 2, 0.002, coverage * 2), WATER_MATERIAL);
-  waterMesh.position.set(midX, 0.0007, midY);
+  // A real grid of vertices (not a 1x1 box face) so the shader above has
+  // something to actually displace into waves -- 64 segments across is
+  // plenty for gentle ripples at this scale without a meaningful vertex-
+  // count cost (this mesh's own onBeforeRender-free vertex shader runs on
+  // the GPU regardless).
+  const waterGeometry = new THREE.PlaneGeometry(coverage * 2, coverage * 2, 64, 64);
+  const waterMesh = new THREE.Mesh(waterGeometry, makeWaterMaterial());
+  waterMesh.rotation.x = -Math.PI / 2;
+  waterMesh.position.set(midX, 0.0015, midY);
   scene.add(waterMesh);
   handles.push({ mesh: waterMesh });
 

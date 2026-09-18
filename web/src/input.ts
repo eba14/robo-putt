@@ -17,6 +17,7 @@ import { SwingController, positionStance, computeStanceTransform } from './swing
 import { HudPanel } from './hud';
 import { AimVisuals } from './aimline';
 import { type ScoreData, loadScores, saveScores, updateHoleIfBetter } from './scores';
+import { AudioManager } from './audio';
 
 // --- key state -------------------------------------------------------
 // A held-keys set (for continuous adjustment) plus an edge-triggered
@@ -61,6 +62,57 @@ const POWER_RAMP = 2.304; // /s^2
 
 const MAX_STROKES = 5; // matches game.py's MAX_STROKES -- gives up and moves on past this
 
+// How "stopped" the ball has to be, and for how long, before the robot
+// starts gliding to it -- direct user feedback: the old check (a single
+// instantaneous dip below this same threshold) let the robot start moving
+// while the ball was still visibly rolling/settling, since a slowing-but-
+// not-yet-stopped ball can dip under a loose threshold for one frame
+// (mid-bounce/wobble) while still decelerating overall. REST_HOLD_TIME is
+// the actual fix -- speed has to stay under the threshold continuously,
+// not just once.
+//
+// The threshold ITSELF is deliberately left close to its original value,
+// not tightened -- confirmed directly (not assumed) that a much stricter
+// number (0.015, tried first) runs straight into this damping model's own
+// long exponential tail: BALL_LINEAR_DAMPING is a pure velocity-
+// proportional drag (see ball.ts's own comment -- there's no separate
+// rolling-friction term doing real work once the ball's actually
+// rolling), so speed approaches zero asymptotically and a small enough
+// threshold is *never effectively reached* in any reasonable time --
+// traced a genuinely gentle putt (well under half power) still moving at
+// 26+ seconds. 0.05 is what "looks stopped" to a player without chasing
+// an asymptote that never resolves.
+const REST_SPEED_THRESHOLD = 0.05; // m/s
+const REST_HOLD_TIME = 0.35; // seconds
+
+// A hard ceiling on how long "settling" waits at all, regardless of the
+// threshold above -- the exponential-decay tail this threshold's own
+// comment describes means even 0.05 isn't always reached quickly (traced
+// a real, modest putt still above it at 26+ seconds). SETTLE_TIMEOUT_SPEED
+// here is a sanity bound, not a second "looks stopped" threshold to chase
+// the same asymptote against -- deliberately well above REST_SPEED_
+// THRESHOLD, just high enough that a putt is reliably already under it by
+// SETTLE_TIMEOUT seconds in (confirmed against a real traced decay curve:
+// ~0.36 m/s at the 6s mark for a well-under-half-power putt), so the
+// *timeout* is what actually decides, not this speed check re-gating it
+// -- only a ball that's somehow still legitimately fast this far in
+// (still ricocheting between obstacles, say) keeps waiting past it.
+const SETTLE_TIMEOUT = 6; // seconds
+const SETTLE_TIMEOUT_SPEED = 0.5; // m/s
+
+// A ball whose Y has fallen this far below the playing surface has left
+// every valid collider on the course (the always-present rough backdrop
+// has no collider at all -- see main.ts's ground -- so anything outside
+// the current hole's own fairway/wall footprint is in freefall, not
+// resting on anything). Real, previously unhandled: an overshot backward
+// hit past the tee's open end (no wall there, unlike the other three
+// sides), or a wild bounce off an obstacle, would just fall forever with
+// nothing catching it -- the ball frozen mid-fall, no stroke ever
+// registering as "done." Confirmed this is genuinely reachable, not a
+// theoretical worry: the fairway box only extends laneHalfLength + 0.15m
+// past the tee (see course.ts's buildHole), a real, hittable margin.
+const OOB_Y = -0.3;
+
 // How long the robot takes to glide from where it just putted from to its
 // next stance once the ball has settled -- an instant teleport there (the
 // deliberate M3 scope boundary at the time) read as the game freezing/
@@ -75,10 +127,15 @@ function smoothstep(t: number): number {
   return t * t * (3 - 2 * t);
 }
 
-type Phase = 'aim' | 'power' | 'swinging' | 'settling' | 'moving' | 'sunk' | 'complete';
+// M7: how long each hole's intro card shows before play goes live --
+// direct counterpart to game.py's show_hole_intro's brief pause. A key
+// press skips it early (see updateIntro) so it's a beat, not a tax.
+const INTRO_DURATION = 1.8; // seconds
+
+type Phase = 'title' | 'intro' | 'aim' | 'power' | 'swinging' | 'settling' | 'moving' | 'sunk' | 'complete';
 
 export class RoundController {
-  private phase: Phase = 'aim';
+  private phase: Phase = 'title';
   private world: RAPIER.World;
   private scene: THREE.Scene;
   private robot: URDFRobot;
@@ -86,6 +143,7 @@ export class RoundController {
   private swing: SwingController;
   private hud: HudPanel;
   private aimVisuals: AimVisuals;
+  private audio: AudioManager;
 
   private holeIndex = 0;
   private hole: Hole;
@@ -98,9 +156,12 @@ export class RoundController {
   private confirmedAngle = 0;
   private confirmedPower = 0;
   private strokes = 0;
+  private restElapsed = 0;
+  private settlingElapsed = 0;
   private startTime = performance.now();
   private hasMoved = false;
   private wasInSand = false;
+  private roundStrokes: number[] = []; // this round's final per-hole stroke counts, for the end-of-round summary
   private scoreData: ScoreData;
 
   private moveElapsed = 0;
@@ -108,6 +169,8 @@ export class RoundController {
   private moveFromQuat = new THREE.Quaternion();
   private moveToPos = new THREE.Vector3();
   private moveToQuat = new THREE.Quaternion();
+
+  private introElapsed = 0;
 
   private onHoleReady?: (hole: Hole, built: BuiltHole) => void;
 
@@ -119,6 +182,7 @@ export class RoundController {
     swing: SwingController,
     hud: HudPanel,
     aimVisuals: AimVisuals,
+    audio: AudioManager,
     onHoleReady?: (hole: Hole, built: BuiltHole) => void,
   ) {
     this.world = world;
@@ -128,6 +192,7 @@ export class RoundController {
     this.swing = swing;
     this.hud = hud;
     this.aimVisuals = aimVisuals;
+    this.audio = audio;
     this.onHoleReady = onHoleReady;
     this.scoreData = loadScores();
 
@@ -135,24 +200,45 @@ export class RoundController {
     this.built = buildHole(world, scene, this.hole, STAGE_TEE_XY);
     this.ballXY = [...STAGE_TEE_XY];
     this.onHoleReady?.(this.hole, this.built);
-    this.enterAim();
+
+    // M7: the round's timer/input don't start until the player confirms
+    // the title screen (game.py's wait_for_start) -- hole 1's geometry is
+    // already built above so the scene behind the title card isn't empty,
+    // but nothing about it is live yet.
+    this.phase = 'title';
+    this.hud.showStartScreen();
   }
 
   update(dt: number) {
-    if (this.phase === 'complete') return;
+    this.updateWaterAnimation(dt);
 
-    const elapsed = (performance.now() - this.startTime) / 1000;
-    const best = this.scoreData.holes[this.hole.name] ?? null;
-    this.hud.setHeader(
-      `Hole ${this.holeIndex + 1}/${HOLES.length}: ${this.hole.name}`,
-      this.hole.difficulty,
-      this.hole.par,
-      this.strokes,
-      elapsed,
-      best,
-    );
+    // Matches game.py's `M` mute/unmute -- checked every frame regardless
+    // of phase, same as the original (works on the title screen too).
+    if (wasTriggered('KeyM')) {
+      const muted = this.audio.toggleMute();
+      this.hud.setMuted(muted);
+    }
+
+    if (this.phase !== 'title' && this.phase !== 'complete') {
+      const elapsed = (performance.now() - this.startTime) / 1000;
+      const best = this.scoreData.holes[this.hole.name] ?? null;
+      this.hud.setHeader(
+        `Hole ${this.holeIndex + 1}/${HOLES.length}: ${this.hole.name}`,
+        this.hole.difficulty,
+        this.hole.par,
+        this.strokes,
+        elapsed,
+        best,
+      );
+    }
 
     switch (this.phase) {
+      case 'title':
+        this.updateTitle();
+        break;
+      case 'intro':
+        this.updateIntro(dt);
+        break;
       case 'aim':
         this.updateAim(dt);
         break;
@@ -161,18 +247,68 @@ export class RoundController {
         break;
       case 'swinging':
         this.swing.update(dt);
-        if (this.swing.isIdle) this.phase = 'settling';
+        if (this.swing.isIdle) {
+          this.phase = 'settling';
+          this.settlingElapsed = 0;
+        }
         break;
       case 'settling':
-        this.updateSettling();
+        this.updateSettling(dt);
         break;
       case 'moving':
         this.updateMoving(dt);
         break;
       case 'sunk':
         break; // waiting on sinkBall's animation + banner timeout (see updateSettling) -- input ignored
+      case 'complete':
+        this.updateComplete();
+        break;
     }
     clearTriggered();
+  }
+
+  /** Advances the water shader's time uniform (see hazards.ts's
+   * makeWaterMaterial) for whichever water-hole meshes are currently
+   * built -- ties the animation's lifetime directly to `this.built`
+   * instead of a separate registry, so it just stops updating once
+   * teardownHole drops the reference, no cleanup bookkeeping needed. */
+  private updateWaterAnimation(dt: number) {
+    for (const handle of this.built.handles) {
+      const material = (handle.mesh as THREE.Mesh).material as THREE.ShaderMaterial | undefined;
+      if (material?.uniforms?.uTime) material.uniforms.uTime.value += dt;
+    }
+  }
+
+  /** M7's title screen -- waits for the player to confirm before anything
+   * (the round timer included) actually starts. See the constructor for
+   * why hole 1's geometry is already built and sitting behind it. */
+  private updateTitle() {
+    if (wasTriggered('Space') || wasTriggered('Enter')) {
+      this.audio.resume(); // must happen inside a real user-gesture handler -- this keydown is one
+      this.audio.play('uiConfirm');
+      this.audio.playAmbientLoop();
+      this.hud.hideStartScreen();
+      this.enterHoleIntro();
+    }
+  }
+
+  private enterHoleIntro() {
+    this.phase = 'intro';
+    this.introElapsed = 0;
+    this.hud.showHoleIntro(this.holeIndex + 1, HOLES.length, this.hole.name, this.hole.difficulty, this.hole.par);
+  }
+
+  /** M7's per-hole intro card -- a brief pause (or a keypress to skip it)
+   * before `enterAim` actually goes live. The hole's own elapsed-time
+   * timer starts here, not before -- a hole's "Time:" shouldn't include
+   * however long the player spent reading its intro card. */
+  private updateIntro(dt: number) {
+    this.introElapsed += dt;
+    if (this.introElapsed >= INTRO_DURATION || wasTriggered('Space') || wasTriggered('Enter')) {
+      this.hud.hideHoleIntro();
+      this.startTime = performance.now();
+      this.enterAim();
+    }
   }
 
   private enterAim() {
@@ -200,6 +336,7 @@ export class RoundController {
 
     if (wasTriggered('Space') || wasTriggered('Enter')) {
       this.confirmedAngle = angle;
+      this.audio.play('uiConfirm');
       this.enterPower();
     }
   }
@@ -237,6 +374,7 @@ export class RoundController {
     this.hud.clearPower();
     this.strokes += 1;
     this.hasMoved = false;
+    this.audio.play('swingWhoosh');
 
     const direction: [number, number] = [Math.cos(this.confirmedAngle), Math.sin(this.confirmedAngle)];
     positionStance(this.robot, this.ballXY[0], this.ballXY[1], direction);
@@ -244,19 +382,29 @@ export class RoundController {
     const speed = powerToSpeed(this.confirmedPower);
     this.swing.play(() => {
       this.ball.body.setLinvel({ x: speed * direction[0], y: 0, z: speed * direction[1] }, true);
+      this.audio.play('puttImpact');
     });
   }
 
-  private updateSettling() {
+  private updateSettling(dt: number) {
+    this.settlingElapsed += dt;
     const pos = this.ball.body.translation();
     const speed = ballSpeed(this.ball.body);
     if (speed > 0.05) this.hasMoved = true;
 
-    this.wasInSand = applySandEffect(this.ball, pos.x, pos.z, this.built.hazardZones, this.wasInSand);
+    if (pos.y < OOB_Y) {
+      this.handleOutOfBounds();
+      return;
+    }
+
+    const isInSandNow = applySandEffect(this.ball, pos.x, pos.z, this.built.hazardZones, this.wasInSand);
+    if (isInSandNow && !this.wasInSand) this.audio.play('sandShuffle');
+    this.wasInSand = isInSandNow;
 
     if (isSunk(pos.x, pos.z, this.built.holeXY, this.built.radius, speed)) {
       this.phase = 'sunk'; // input ignored until advanceToNextHole below re-enters 'aim' --
                             // otherwise arrow keys would start moving the robot mid-celebration
+      this.audio.play('sink');
 
       const elapsed = (performance.now() - this.startTime) / 1000;
       const wasNewBest =
@@ -274,20 +422,68 @@ export class RoundController {
       return;
     }
 
-    if (this.hasMoved && speed < 0.05) {
-      if (this.strokes >= MAX_STROKES) {
-        this.phase = 'sunk'; // reusing the same "input ignored, waiting on a timed banner" state
-        this.hud.showBanner('Gave up', '#f87171');
-        setTimeout(() => {
-          this.hud.clearBanner();
-          this.advanceToNextHole();
-        }, 1200);
-        return;
-      }
-      // Ball rests wherever it stopped -- same hole, next stroke from
-      // there, but glide the robot over to it first (see MOVE_DURATION).
-      this.enterMoving(pos.x, pos.z);
+    if (!this.hasMoved) return; // never left the tee yet this stroke -- nothing to settle
+
+    if (speed < REST_SPEED_THRESHOLD) {
+      this.restElapsed += dt;
+    } else {
+      this.restElapsed = 0; // still visibly rolling -- reset the hold timer, not just check once
     }
+    const genuinelyAtRest = this.restElapsed >= REST_HOLD_TIME;
+    // See SETTLE_TIMEOUT's own comment -- the damping model's exponential
+    // tail means genuinelyAtRest can take a very long time to ever
+    // trigger. A flat cap once SETTLE_TIMEOUT has elapsed, gated only by
+    // a sanity bound (not still legitimately flying) rather than a second
+    // speed threshold -- gating on SETTLE_TIMEOUT_SPEED too just moved
+    // the same asymptote problem one step over, since crossing a lower
+    // threshold is still subject to the same slow tail.
+    const waitedLongEnough = this.settlingElapsed >= SETTLE_TIMEOUT && speed < SETTLE_TIMEOUT_SPEED;
+    if (!genuinelyAtRest && !waitedLongEnough) return;
+    this.restElapsed = 0;
+
+    if (this.strokes >= MAX_STROKES) {
+      this.phase = 'sunk'; // reusing the same "input ignored, waiting on a timed banner" state
+      this.audio.play('giveUp');
+      this.hud.showBanner('Gave up', '#f87171');
+      setTimeout(() => {
+        this.hud.clearBanner();
+        this.advanceToNextHole();
+      }, 1200);
+      return;
+    }
+    // Ball rests wherever it stopped -- same hole, next stroke from
+    // there, but glide the robot over to it first (see MOVE_DURATION).
+    this.enterMoving(pos.x, pos.z);
+  }
+
+  /** A stroke that sends the ball past every wall this course has (real,
+   * reachable -- see OOB_Y's own comment) costs a stroke and resets to
+   * where it was hit from, same spirit as real golf's out-of-bounds rule
+   * -- not a silent freeze while the ball falls forever off-camera. */
+  private handleOutOfBounds() {
+    this.restElapsed = 0;
+    this.hasMoved = false;
+    this.strokes += 1;
+
+    if (this.strokes >= MAX_STROKES) {
+      this.phase = 'sunk';
+      this.audio.play('giveUp');
+      this.hud.showBanner('Out of bounds -- Gave up', '#f87171');
+      setTimeout(() => {
+        this.hud.clearBanner();
+        this.advanceToNextHole();
+      }, 1200);
+      return;
+    }
+
+    this.audio.play('wallBank'); // stands in for "you hit something out there," same as a normal bank
+    this.hud.showBanner('Out of bounds! +1 stroke', '#f87171');
+    setTimeout(() => this.hud.clearBanner(), 1000);
+
+    this.ball.body.setTranslation({ x: this.ballXY[0], y: BALL_SPAWN_Y, z: this.ballXY[1] }, true);
+    this.ball.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
+    this.ball.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
+    this.enterMoving(this.ballXY[0], this.ballXY[1]);
   }
 
   private enterMoving(newBallX: number, newBallZ: number) {
@@ -319,15 +515,17 @@ export class RoundController {
   }
 
   private advanceToNextHole() {
+    this.roundStrokes.push(this.strokes); // this hole's final tally, for the round-end summary
     teardownHole(this.world, this.scene, this.built);
     this.holeIndex += 1;
 
     if (this.holeIndex >= HOLES.length) {
       this.phase = 'complete';
+      this.audio.play('roundComplete');
       this.aimVisuals.hideAll();
       this.hud.clearPrompt();
       this.hud.clearPower();
-      this.hud.showBanner('Round complete!', '#ffdc5a');
+      this.hud.showRoundSummary(HOLES, this.roundStrokes);
       return;
     }
 
@@ -338,9 +536,39 @@ export class RoundController {
     this.ball.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
     this.ball.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
     this.strokes = 0;
-    this.startTime = performance.now();
     this.wasInSand = false;
     this.onHoleReady?.(this.hole, this.built);
-    this.enterAim();
+    // The next hole's own timer starts once its intro card closes (see
+    // enterHoleIntro/updateIntro), not here -- matches the same "don't
+    // start the clock until the player's actually looking at the hole"
+    // rule the title screen applies to hole 1.
+    this.enterHoleIntro();
+  }
+
+  /** The only "exit" a browser game really has -- there's no OS window to
+   * close, so the meaningful equivalent is a real end-of-round summary
+   * (not just a fleeting banner) plus a way to play again without
+   * reloading the page. */
+  private updateComplete() {
+    if (wasTriggered('Space') || wasTriggered('Enter')) {
+      this.audio.play('uiConfirm');
+      this.hud.hideRoundSummary();
+      this.restartRound();
+    }
+  }
+
+  private restartRound() {
+    this.holeIndex = 0;
+    this.roundStrokes = [];
+    this.hole = HOLES[0];
+    this.built = buildHole(this.world, this.scene, this.hole, STAGE_TEE_XY);
+    this.ballXY = [...STAGE_TEE_XY];
+    this.ball.body.setTranslation({ x: STAGE_TEE_XY[0], y: BALL_SPAWN_Y, z: STAGE_TEE_XY[1] }, true);
+    this.ball.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
+    this.ball.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
+    this.strokes = 0;
+    this.wasInSand = false;
+    this.onHoleReady?.(this.hole, this.built);
+    this.enterHoleIntro();
   }
 }

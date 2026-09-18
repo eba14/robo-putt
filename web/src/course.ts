@@ -16,6 +16,8 @@ import * as palette from './palette';
 import { makeFairwayTexture } from './textures';
 import { spawnObstacle, spawnWaterSurround, type SandZone } from './hazards';
 import { type CleanupHandle, yawQuaternion, addStaticBox, FAIRWAY_TOP_Y } from './geometry';
+import { spawnScenery } from './scenery';
+import { untrackBody } from './physics';
 
 export interface Obstacle {
   shape?: 'island' | 'sand' | 'ramp' | 'windmill';
@@ -130,7 +132,14 @@ export function cameraFraming(
   const scale = Math.max(1, laneLength / REF_LANE_LENGTH);
   const widthPad = Math.max(0, laneHalfWidth - DEFAULT_LANE_HALF_WIDTH) * 1.5;
   const lateralDist = 2.6 * scale + widthPad;
-  const heightDist = 1.8 * scale;
+  // Flatter than the original 1.8x -- confirmed directly (not assumed)
+  // that the steeper ratio put the camera's whole frustum below the true
+  // horizon (its topmost edge was still ~8 degrees below level), so the
+  // backdrop's lake/mountains (see backdrop.ts) were never in view by
+  // default, only reachable by manually orbiting up. This ratio puts the
+  // horizon just inside the top of frame instead, without flattening the
+  // view so much gameplay reads worse.
+  const heightDist = 1.3 * scale;
 
   return {
     position: [midX + perp[0] * lateralDist, heightDist, midY + perp[1] * lateralDist],
@@ -275,6 +284,11 @@ export function buildHole(
   scene.add(teeMesh);
   handles.push({ mesh: teeMesh });
 
+  // Purely decorative -- trees/bushes/rocks in the rough around the lane
+  // (see scenery.ts). Torn down with everything else in `handles`;
+  // skipped for water holes, where it'd look wrong standing in the water.
+  handles.push(...spawnScenery(scene, teeXY, holeXY, laneHalfWidth, hole.elevated ?? false));
+
   return { holeXY, teeXY, radius: hole.radius, handles, hazardZones };
 }
 
@@ -284,7 +298,10 @@ export function buildHole(
  * need to track the body, not the collider separately. */
 export function teardownHole(world: RAPIER.World, scene: THREE.Scene, built: BuiltHole) {
   for (const handle of built.handles) {
-    if (handle.body) world.removeRigidBody(handle.body);
+    if (handle.body) {
+      untrackBody(handle.body); // no-op for handles never trackBody'd (most of them) -- see physics.ts
+      world.removeRigidBody(handle.body);
+    }
     scene.remove(handle.mesh);
   }
 }

@@ -48,7 +48,8 @@ export function spawnBall(world: RAPIER.World, scene: THREE.Scene, x: number, z:
   const colliderDesc = RAPIER.ColliderDesc.ball(BALL_RADIUS)
     .setFriction(BALL_FRICTION)
     .setRestitution(BALL_RESTITUTION)
-    .setDensity(1.2); // ~a real golf ball's density relative to its size; mass itself isn't tuned against anything
+    .setDensity(1.2) // ~a real golf ball's density relative to its size; mass itself isn't tuned against anything
+    .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS); // feeds main.ts's wall-bank sound trigger
 
   const collider = world.createCollider(colliderDesc, body);
 
@@ -126,17 +127,17 @@ export function applySandEffect(
 // solver (scripts/calibrate-ball.mjs's sweep), NOT copied from ball.py's
 // Bullet-calibrated numbers -- confirmed elsewhere in this project that
 // the two engines' damping models don't transfer.
-export const MIN_PUTT_SPEED = 0.15; // rolls ~0.065m -- a genuinely gentle tap
-export const MAX_PUTT_SPEED = 3.6; // rolls ~2.36m -- clears hole 1's 2.2m with real margin
-
 const _SPEED_TO_DISTANCE: [number, number][] = [
   [0.15, 0.0649], [0.25, 0.1283], [0.4, 0.2249], [0.6, 0.3554], [0.8, 0.4869],
   [1.0, 0.6191], [1.3, 0.8186], [1.6, 1.0186], [2.0, 1.286], [2.4, 1.5539],
   [2.8, 1.8222], [3.2, 2.0907], [3.6, 2.3592], [4.0, 2.6275], [4.5, 2.9632], [5.0, 3.2988],
 ];
 
+// The floor/ceiling of the table above -- 0.15 m/s rolls ~0.065m (a
+// genuinely gentle tap), 3.6 m/s rolls ~2.36m (clears hole 1's 2.2m with
+// real margin).
 const _MIN_DISTANCE = _SPEED_TO_DISTANCE[0][1];
-const _MAX_DISTANCE = 2.3592; // matches the 3.6 m/s entry -- MAX_PUTT_SPEED's calibrated distance
+const _MAX_DISTANCE = 2.3592;
 
 function distanceToSpeed(targetDistance: number): number {
   const table = _SPEED_TO_DISTANCE;

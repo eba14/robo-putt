@@ -80,7 +80,13 @@ export function makeRoughTexture(size = 512, repeat = 24): THREE.CanvasTexture {
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
   const rand = mulberry32(7);
-  const base: [number, number, number] = [36, 58, 34];
+  // A richer, more saturated forest green than before -- still dark
+  // relative to the fairway (real contrast between rough/fairway matters),
+  // but with the green channel pulled well above red/blue instead of
+  // sitting close to them, which read as a muddy/desaturated olive rather
+  // than a "dark green golf-course rough" under this scene's brighter
+  // lighting pass.
+  const base: [number, number, number] = [28, 82, 38];
 
   ctx.fillStyle = `rgb(${base[0]}, ${base[1]}, ${base[2]})`;
   ctx.fillRect(0, 0, size, size);
@@ -98,7 +104,7 @@ export function makeFairwayTexture(size = 512, repeat = 6): THREE.CanvasTexture 
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
   const rand = mulberry32(11);
-  const base: [number, number, number] = [74, 132, 58];
+  const base: [number, number, number] = [82, 152, 64];
 
   ctx.fillStyle = `rgb(${base[0]}, ${base[1]}, ${base[2]})`;
   ctx.fillRect(0, 0, size, size);

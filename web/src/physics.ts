@@ -22,6 +22,12 @@ export async function initPhysics(): Promise<void> {
 
 export const TIMESTEP = 1 / 240; // matches arm/simulation.py's setTimeStep AND scripts/calibrate-ball.mjs
 
+// Created alongside the world (needs RAPIER.init() to have already
+// resolved, same as the World constructor itself) -- collision-start
+// events feed ball.ts's wall-bank sound (see main.ts's animate loop),
+// not used for anything physics-affecting.
+let eventQueue: RAPIER.EventQueue | null = null;
+
 export function createWorld(): RAPIER.World {
   // Same magnitude as arm/simulation.py's setGravity(0, 0, -9.8) -- just
   // pointed down Y instead of Z, matching this engine's up axis.
@@ -34,6 +40,7 @@ export function createWorld(): RAPIER.World {
   // explicitly used, so the two were quietly simulating different physics
   // even with identical friction/restitution/linearDamping values.
   world.timestep = TIMESTEP;
+  eventQueue = new RAPIER.EventQueue(true);
   return world;
 }
 
@@ -52,10 +59,20 @@ export function stepWorld(world: RAPIER.World, deltaSeconds: number) {
   accumulator += deltaSeconds;
   let steps = 0;
   while (accumulator >= TIMESTEP && steps < MAX_STEPS_PER_FRAME) {
-    world.step();
+    world.step(eventQueue ?? undefined);
     accumulator -= TIMESTEP;
     steps++;
   }
+}
+
+/** Reports every collider pair that *started* touching since the last
+ * drain -- ball.ts's collider needs ActiveEvents.COLLISION_EVENTS set for
+ * it to show up here at all (course/hazard colliders don't need it; one
+ * side having it enabled is enough for Rapier to report the pair). */
+export function drainCollisionStarts(onStart: (handle1: number, handle2: number) => void) {
+  eventQueue?.drainCollisionEvents((handle1, handle2, started) => {
+    if (started) onStart(handle1, handle2);
+  });
 }
 
 interface SyncedBody {
@@ -65,11 +82,25 @@ interface SyncedBody {
 
 const synced: SyncedBody[] = [];
 
-/** Registers a dynamic body to have its mesh follow it every frame --
- * static bodies (the course geometry) never move, so there's no reason
- * to pay for tracking those. */
+/** Registers a dynamic (or kinematic) body to have its mesh follow it
+ * every frame -- static bodies (the course geometry) never move, so
+ * there's no reason to pay for tracking those. */
 export function trackBody(body: RAPIER.RigidBody, mesh: THREE.Object3D) {
   synced.push({ body, mesh });
+}
+
+/** Counterpart to trackBody, for anything tracked that doesn't live for
+ * the whole session the way the ball does (the windmill blade, currently
+ * the only other trackBody caller, gets torn down with its hole). Without
+ * this, teardownHole's world.removeRigidBody leaves a dangling entry here
+ * pointing at a now-invalid body -- syncMeshes would keep calling
+ * .translation()/.rotation() on it every frame after removal. Safe to
+ * call on a body that was never tracked (a no-op) -- teardownHole calls
+ * it unconditionally for every handle with a body, not just the ones it
+ * knows were tracked. */
+export function untrackBody(body: RAPIER.RigidBody) {
+  const index = synced.findIndex((s) => s.body === body);
+  if (index !== -1) synced.splice(index, 1);
 }
 
 export function syncMeshes() {

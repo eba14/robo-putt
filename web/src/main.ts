@@ -34,7 +34,7 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import URDFLoader from 'urdf-loader';
 import type { URDFRobot } from 'urdf-loader';
 
-import { initPhysics, createWorld, syncMeshes, stepWorld } from './physics';
+import { initPhysics, createWorld, syncMeshes, stepWorld, drainCollisionStarts } from './physics';
 import { HOLES, STAGE_TEE_XY, holeWorldPosition, cameraFraming } from './course';
 import { spawnBall } from './ball';
 import { SwingController, positionStance } from './swing';
@@ -43,6 +43,8 @@ import { HudPanel } from './hud';
 import { AimVisuals } from './aimline';
 import { RoundController } from './input';
 import { makeRoughTexture } from './textures';
+import { spawnBackgroundLake, spawnMountains } from './backdrop';
+import { AudioManager } from './audio';
 
 import './style.css';
 
@@ -59,8 +61,14 @@ renderer.setPixelRatio(window.devicePixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
+// NeutralToneMapping, not ACESFilmic -- ACES's whole point is a filmic,
+// slightly desaturated highlight rolloff for photorealism, which was
+// fighting against the bright, saturated, cheerful look this game is
+// actually going for (closer to Roblox-style minigolf than a realistic
+// render). Neutral keeps HDR highlights from clipping without crushing
+// color the same way.
+renderer.toneMapping = THREE.NeutralToneMapping;
+renderer.toneMappingExposure = 1.2;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 app.appendChild(renderer.domElement);
 
@@ -71,7 +79,11 @@ const scene = new THREE.Scene();
 // no depth cue at all; even this small gradient reads as "an environment"
 // rather than "a color swatch behind the model."
 scene.background = makeSkyGradient('#bfe3ff', '#eaf6ff');
-scene.fog = new THREE.Fog(0xdcefff, 12, 40);
+// Far distance pushed out from 40 to 85 -- backdrop.ts's mountain ring
+// (radius 34-56 from the origin) needs real room to still be visible
+// instead of fully fogged into a flat color; near distance (15, up from
+// 12) keeps the close-in falloff feeling about the same.
+scene.fog = new THREE.Fog(0xdcefff, 15, 85);
 
 // A real (if generic) environment map -- every MeshStandardMaterial in
 // this scene has some metalness/roughness, but with nothing to actually
@@ -135,7 +147,7 @@ app.appendChild(cameraHint);
 // --- lighting ------------------------------------------------------
 // Two real, dynamic light sources -- a shadow-casting "sun" plus a sky/
 // ground ambient fill -- in place of PyBullet's single flat headlamp.
-const sun = new THREE.DirectionalLight(0xfff4e0, 3.0);
+const sun = new THREE.DirectionalLight(0xfff4e0, 3.6);
 sun.position.set(3, 5, 2);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
@@ -148,7 +160,7 @@ sun.shadow.camera.bottom = -4;
 sun.shadow.bias = -0.0006;
 scene.add(sun);
 
-const sky = new THREE.HemisphereLight(0xcfe8ff, 0x3a4a2e, 0.9);
+const sky = new THREE.HemisphereLight(0xcfe8ff, 0x4a6a3e, 1.15);
 scene.add(sky);
 
 // --- ground -- a darker, clumpier "rough" (see textures.ts), replacing
@@ -164,11 +176,14 @@ ground.rotation.x = -Math.PI / 2;
 ground.receiveShadow = true;
 scene.add(ground);
 
-const grid = new THREE.GridHelper(4, 16, 0x2f5a2c, 0x2f5a2c);
-(grid.material as THREE.Material).opacity = 0.25;
-(grid.material as THREE.Material).transparent = true;
-grid.position.y = 0.001;
-scene.add(grid);
+// The wider environment -- a lake surrounding the whole course (masked by
+// `ground` above within its own 40x40 footprint, visible past its edge)
+// and a ring of distant mountains beyond that (see backdrop.ts). Built
+// once here, not per-hole -- unlike course.ts's own per-hole water hazard,
+// this sits far outside the playable area and never needs rebuilding.
+const backgroundLake = spawnBackgroundLake(scene);
+const backgroundLakeMaterial = backgroundLake.material as THREE.ShaderMaterial;
+spawnMountains(scene);
 
 // The mesh's own .mtl is a flat, textureless mid-gray (confirmed by
 // reading meshes/link_1.mtl directly) -- not a color scheme worth keeping.
@@ -279,6 +294,13 @@ await initPhysics();
 const world = createWorld();
 const ball = spawnBall(world, scene, STAGE_TEE_XY[0], STAGE_TEE_XY[1]);
 
+// Sound effects -- see audio.ts's own comment on why these are the
+// actual recovered .wav bytes, not resynthesized. AudioContext itself is
+// legal to construct without a user gesture; it just starts 'suspended'
+// until one (input.ts's title-screen confirm calls audio.resume()).
+const audio = new AudioManager();
+await audio.loadAll();
+
 // Robot loaded via awaited loadAsync (not the M1-M3 fire-and-forget
 // .load(cb)) so everything below -- HUD, aim visuals, the round
 // controller -- can assume it's fully ready, no null-checking needed at
@@ -314,7 +336,7 @@ const aimVisuals = new AimVisuals(scene);
 // which made every later hole hard to even look at properly (on top of a
 // separate, now-fixed geometry bug -- see geometry.ts's yawQuaternion --
 // that had actually misoriented every angled hole's fairway/walls).
-const round = new RoundController(world, scene, robot, ball, swing, hud, aimVisuals, (hole, built) => {
+const round = new RoundController(world, scene, robot, ball, swing, hud, aimVisuals, audio, (hole, built) => {
   const frame = cameraFraming(hole, built.teeXY);
   camera.position.set(...frame.position);
   controls.target.set(...frame.target);
@@ -329,6 +351,9 @@ window.addEventListener('resize', () => {
 });
 
 let lastTime = performance.now();
+let lastWallBankTime = 0;
+const WALL_BANK_COOLDOWN = 0.15; // seconds -- a ball grazing along a wall can generate several
+                                   // collision-start events in quick succession; one sound per graze, not a machine gun
 
 function animate() {
   requestAnimationFrame(animate);
@@ -339,7 +364,28 @@ function animate() {
   lastTime = now;
   stepWorld(world, delta);
   syncMeshes();
+
+  // A real bank sound on actual wall/obstacle contact, not on the ball's
+  // routine (silent) contact with the fairway it's already rolling on --
+  // gated on the ball still having real speed, since a *reset* ball
+  // (hole transition, out-of-bounds) also generates a fresh collision-
+  // start against the fairway the instant it's placed, at zero velocity;
+  // a ball actually cannoning off something mid-roll always has real speed.
+  const ballSpeedNow = ball.body.linvel();
+  const ballSpeedMag = Math.hypot(ballSpeedNow.x, ballSpeedNow.z);
+  if (ballSpeedMag > 0.15 && now - lastWallBankTime > WALL_BANK_COOLDOWN * 1000) {
+    drainCollisionStarts((h1, h2) => {
+      if (h1 === ball.collider.handle || h2 === ball.collider.handle) {
+        audio.play('wallBank');
+        lastWallBankTime = now;
+      }
+    });
+  } else {
+    drainCollisionStarts(() => {}); // still drain -- an un-drained queue just grows every step
+  }
+
   round.update(delta);
+  backgroundLakeMaterial.uniforms.uTime.value += delta;
 
   controls.update();
   renderer.render(scene, camera);
