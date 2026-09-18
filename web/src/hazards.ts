@@ -405,7 +405,15 @@ export function spawnWaterSurround(
   // count cost (this mesh's own onBeforeRender-free vertex shader runs on
   // the GPU regardless).
   const waterGeometry = new THREE.PlaneGeometry(coverage * 2, coverage * 2, 64, 64);
-  const waterMesh = new THREE.Mesh(waterGeometry, makeWaterMaterial());
+  // amplitudeScale=2, not the shader's own default of 1 -- confirmed
+  // directly (a quick position-probe, not a guess) that this still stays
+  // safely inside the vertical gap between the ground plane (y=0) and the
+  // fairway's own top (y=0.003, see geometry.ts's FAIRWAY_TOP_Y) almost
+  // everywhere this water is actually visible (the border ring around the
+  // lane where nothing else occludes it) -- the original amplitudeScale=1
+  // default was a conservative first guess made before anyone had
+  // measured that gap precisely, not a hard ceiling.
+  const waterMesh = new THREE.Mesh(waterGeometry, makeWaterMaterial(2));
   waterMesh.rotation.x = -Math.PI / 2;
   waterMesh.position.set(midX, 0.0015, midY);
   scene.add(waterMesh);
@@ -426,6 +434,70 @@ export function spawnWaterSurround(
     rockMesh.castShadow = true;
     scene.add(rockMesh);
     handles.push({ mesh: rockMesh });
+  }
+
+  return handles;
+}
+
+/**
+ * Real open water flanking a `walls: false` beam segment (hole 8's "The
+ * Beam") -- unlike spawnWaterSurround's tight in-hole water (which sits
+ * directly under/around a lane it can't be allowed to visually poke
+ * through), this water has no adjacent fairway surface immediately above
+ * it on its outer side, so it can afford a meaningfully bigger,
+ * choppier amplitude without reintroducing the z-fighting the small
+ * default amplitude exists to avoid -- informed by (though not as
+ * extreme as) the background lake's own amplitudeScale=24, since this
+ * water still sits close enough to the beam's own fairway edge to want
+ * some restraint.
+ */
+export function spawnBeamWater(
+  scene: THREE.Scene,
+  segStart: [number, number],
+  segEnd: [number, number],
+  laneHalfWidth: number,
+): CleanupHandle[] {
+  const handles: CleanupHandle[] = [];
+  const dx = segEnd[0] - segStart[0];
+  const dy = segEnd[1] - segStart[1];
+  const segLength = Math.hypot(dx, dy);
+  const angle = Math.atan2(dy, dx);
+  const mid: [number, number] = [(segStart[0] + segEnd[0]) / 2, (segStart[1] + segEnd[1]) / 2];
+  const perp: [number, number] = [-Math.sin(angle), Math.cos(angle)];
+
+  // Tilt-then-yaw via explicit quaternion composition (yawQuat.multiply
+  // (tiltQuat)) -- NOT naive Euler axis stacking (`rotation.x = ...;
+  // rotation.z = ...`), same rule swing.ts's positionStance documents:
+  // Euler stacking isn't equivalent to composing the two rotations for a
+  // nonzero angle. Reuses geometry.ts's own yawQuaternion for the yaw half
+  // so its sign matches every other rotated piece of course geometry.
+  const tiltQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
+  const yaw = yawQuaternion(angle);
+  const meshQuat = new THREE.Quaternion(yaw.x, yaw.y, yaw.z, yaw.w).multiply(tiltQuat);
+
+  const WATER_HALF_SPAN = 1.1; // how far the water extends out from the beam on each side
+  const size = segLength + 0.6;
+  for (const side of [1, -1]) {
+    const geometry = new THREE.PlaneGeometry(size, WATER_HALF_SPAN * 2, 48, 24);
+    const mesh = new THREE.Mesh(geometry, makeWaterMaterial(9));
+    mesh.quaternion.copy(meshQuat);
+    const centerOffset = laneHalfWidth + WATER_HALF_SPAN;
+    mesh.position.set(mid[0] + perp[0] * centerOffset * side, 0.0012, mid[1] + perp[1] * centerOffset * side);
+    scene.add(mesh);
+    handles.push({ mesh });
+
+    // A couple of shore-rock accents right at the beam's own edge on this
+    // side, same visual language as spawnWaterSurround's rocks.
+    for (const t of [0.2, 0.5, 0.8]) {
+      const rx = segStart[0] + dx * t + perp[0] * (laneHalfWidth + 0.05) * side;
+      const ry = segStart[1] + dy * t + perp[1] * (laneHalfWidth + 0.05) * side;
+      const radius = 0.025 + ((t * 7) % 1) * 0.02;
+      const rockMesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 10, 8), SHORE_ROCK_MATERIAL);
+      rockMesh.position.set(rx, radius * 0.5, ry);
+      rockMesh.castShadow = true;
+      scene.add(rockMesh);
+      handles.push({ mesh: rockMesh });
+    }
   }
 
   return handles;

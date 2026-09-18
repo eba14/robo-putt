@@ -60,6 +60,21 @@ const POWER_MIN_RATE = 0.36; // /s
 const POWER_MAX_RATE = 2.88; // /s
 const POWER_RAMP = 2.304; // /s^2
 
+// How fast the robot's base can physically turn to face a new aim
+// direction, in radians/second -- direct response to user feedback that
+// an instant, zero-cost snap to face wherever the aim line currently
+// points made lining up any shot trivial, dogleg or not. A small in-hole
+// correction (a few degrees) still feels close to instant at this rate,
+// but swinging all the way around for a sharp-angle dogleg (hole 7's
+// ~90 degree bend) now costs a real, visible beat -- the player has to
+// hold the aim key and wait for the base to actually get there, not just
+// tap toward the target angle and putt immediately.
+const TURN_RATE = 2.6; // rad/s
+
+function shortestAngleDelta(from: number, to: number): number {
+  return wrapAngle(to - from);
+}
+
 const MAX_STROKES = 5; // matches game.py's MAX_STROKES -- gives up and moves on past this
 
 // How "stopped" the ball has to be, and for how long, before the robot
@@ -151,6 +166,15 @@ export class RoundController {
 
   private ballXY: [number, number];
   private aimOffset = 0;
+  // The robot base's actual current facing -- separate from `aimOffset`'s
+  // target angle now that turning is rate-limited (see TURN_RATE):
+  // updateAim eases this toward the aim line's target instead of snapping
+  // to it, and a confirm commits to wherever the base actually IS right
+  // now, not wherever the aim line is currently pointing. Kept in sync
+  // (set directly, not eased) at every point the robot's orientation is
+  // set some other way -- the constructor's default facing, the end of
+  // enterMoving's glide, and enterSwinging's final snap.
+  private facingAngle = 0;
   private power = 0.01;
   private powerHeldTime = 0;
   private confirmedAngle = 0;
@@ -169,6 +193,7 @@ export class RoundController {
   private moveFromQuat = new THREE.Quaternion();
   private moveToPos = new THREE.Vector3();
   private moveToQuat = new THREE.Quaternion();
+  private moveTargetAngle = 0;
 
   private introElapsed = 0;
 
@@ -199,6 +224,13 @@ export class RoundController {
     this.hole = HOLES[0];
     this.built = buildHole(world, scene, this.hole, STAGE_TEE_XY);
     this.ballXY = [...STAGE_TEE_XY];
+    // Matches main.ts's own default-facing calculation (toward the hole)
+    // so this doesn't disagree with wherever the robot is actually
+    // visually posed on the very first frame.
+    this.facingAngle = Math.atan2(
+      this.built.holeXY[1] - this.ballXY[1],
+      this.built.holeXY[0] - this.ballXY[0],
+    );
     this.onHoleReady?.(this.hole, this.built);
 
     // M7: the round's timer/input don't start until the player confirms
@@ -327,15 +359,27 @@ export class RoundController {
       this.built.holeXY[1] - this.ballXY[1],
       this.built.holeXY[0] - this.ballXY[0],
     );
-    const angle = baseAngle + this.aimOffset;
-    this.aimVisuals.showAim(this.ballXY[0], this.ballXY[1], angle);
-    // Robot visibly turns to face wherever the player is currently
-    // aiming -- an instant snap each frame (no walk animation, same
-    // deliberate scope boundary M3 drew), but real, live feedback.
-    positionStance(this.robot, this.ballXY[0], this.ballXY[1], [Math.cos(angle), Math.sin(angle)]);
+    const targetAngle = baseAngle + this.aimOffset;
+    this.aimVisuals.showAim(this.ballXY[0], this.ballXY[1], targetAngle);
+
+    // The base eases toward targetAngle at a capped rate (TURN_RATE)
+    // instead of snapping to it -- a sharp-angle dogleg now visibly takes
+    // real time to swing around to, not an instant, zero-cost re-aim.
+    const delta = shortestAngleDelta(this.facingAngle, targetAngle);
+    const maxStep = TURN_RATE * dt;
+    this.facingAngle = wrapAngle(
+      Math.abs(delta) <= maxStep ? targetAngle : this.facingAngle + Math.sign(delta) * maxStep,
+    );
+    positionStance(this.robot, this.ballXY[0], this.ballXY[1], [Math.cos(this.facingAngle), Math.sin(this.facingAngle)]);
 
     if (wasTriggered('Space') || wasTriggered('Enter')) {
-      this.confirmedAngle = angle;
+      // Commits to wherever the base is ACTUALLY facing right now, not
+      // wherever the aim line is currently pointing -- snapping the aim
+      // stick to a big angle and confirming before the base has caught up
+      // putts along the stale, not-yet-reached direction. That gap is the
+      // whole point: it's what makes TURN_RATE a real constraint instead
+      // of a cosmetic delay with no gameplay consequence.
+      this.confirmedAngle = this.facingAngle;
       this.audio.play('uiConfirm');
       this.enterPower();
     }
@@ -358,7 +402,8 @@ export class RoundController {
 
     const distance = powerToDistance(this.power);
     const color = powerColor(this.power);
-    this.aimVisuals.showPower(this.ballXY[0], this.ballXY[1], this.confirmedAngle, distance, color);
+    // No in-world power line/landing marker any more -- see aimline.ts's
+    // own comment. The HUD's power bar/text (hud.ts) is the only feedback.
     this.hud.setPower(this.power, distance, color);
 
     if (wasTriggered('Space') || wasTriggered('Enter')) {
@@ -476,8 +521,19 @@ export class RoundController {
       return;
     }
 
-    this.audio.play('wallBank'); // stands in for "you hit something out there," same as a normal bank
-    this.hud.showBanner('Out of bounds! +1 stroke', '#f87171');
+    // hole.hasWaterHazard (hole 8's open-sided beam) reuses this exact
+    // same code path -- a ball that drifts off the beam's narrow, wall-
+    // less width has nothing under it either, so it free-falls and trips
+    // this same OOB_Y check. No new detection logic needed, just a
+    // different sound/message so it reads as "you fell in the water," not
+    // a generic wall bank.
+    if (this.hole.hasWaterHazard) {
+      this.audio.play('splash');
+      this.hud.showBanner('SPLASH! +1 stroke', '#38bdf8');
+    } else {
+      this.audio.play('wallBank'); // stands in for "you hit something out there," same as a normal bank
+      this.hud.showBanner('Out of bounds! +1 stroke', '#f87171');
+    }
     setTimeout(() => this.hud.clearBanner(), 1000);
 
     this.ball.body.setTranslation({ x: this.ballXY[0], y: BALL_SPAWN_Y, z: this.ballXY[1] }, true);
@@ -489,6 +545,7 @@ export class RoundController {
   private enterMoving(newBallX: number, newBallZ: number) {
     this.phase = 'moving';
     this.moveElapsed = 0;
+    this.audio.play('robotGlide'); // was silent -- every other phase transition already had its own sound
     this.moveFromPos.copy(this.robot.position);
     this.moveFromQuat.copy(this.robot.quaternion);
 
@@ -501,6 +558,7 @@ export class RoundController {
       this.built.holeXY[1] - newBallZ,
       this.built.holeXY[0] - newBallX,
     );
+    this.moveTargetAngle = baseAngle;
     const target = computeStanceTransform(newBallX, newBallZ, [Math.cos(baseAngle), Math.sin(baseAngle)]);
     this.moveToPos.copy(target.position);
     this.moveToQuat.copy(target.quaternion);
@@ -511,7 +569,15 @@ export class RoundController {
     const t = smoothstep(Math.min(this.moveElapsed / MOVE_DURATION, 1));
     this.robot.position.lerpVectors(this.moveFromPos, this.moveToPos, t);
     this.robot.quaternion.slerpQuaternions(this.moveFromQuat, this.moveToQuat, t);
-    if (this.moveElapsed >= MOVE_DURATION) this.enterAim();
+    if (this.moveElapsed >= MOVE_DURATION) {
+      // Sync the rate-limited aim-turn tracker to wherever the glide
+      // actually landed -- without this, the next aim phase would ease
+      // FROM the stale pre-swing facing instead of the glide's real
+      // landing orientation, a visible pop-then-correct on the first
+      // aim frame of every new stroke.
+      this.facingAngle = this.moveTargetAngle;
+      this.enterAim();
+    }
   }
 
   private advanceToNextHole() {

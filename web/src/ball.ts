@@ -127,17 +127,29 @@ export function applySandEffect(
 // solver (scripts/calibrate-ball.mjs's sweep), NOT copied from ball.py's
 // Bullet-calibrated numbers -- confirmed elsewhere in this project that
 // the two engines' damping models don't transfer.
+// Extended beyond the original 0.15-5.0 m/s sweep (which capped max power
+// at 2.36m -- an artificial ceiling that was strictly below even that
+// same sweep's own top measured entry, 3.30m at 5.0 m/s, and well short
+// of several holes' real straight-line distances) -- direct user feedback
+// that max power couldn't reach a full-strength putt's worth of distance.
+// Re-measured (not guessed) via scripts/calibrate-ball.mjs's own sweep
+// pattern, extended out to 8.0 m/s.
 const _SPEED_TO_DISTANCE: [number, number][] = [
   [0.15, 0.0649], [0.25, 0.1283], [0.4, 0.2249], [0.6, 0.3554], [0.8, 0.4869],
   [1.0, 0.6191], [1.3, 0.8186], [1.6, 1.0186], [2.0, 1.286], [2.4, 1.5539],
   [2.8, 1.8222], [3.2, 2.0907], [3.6, 2.3592], [4.0, 2.6275], [4.5, 2.9632], [5.0, 3.2988],
+  [5.5, 3.6343], [6.0, 3.97], [6.5, 4.3056], [7.0, 4.6412], [7.5, 4.9766], [8.0, 5.3121],
 ];
 
 // The floor/ceiling of the table above -- 0.15 m/s rolls ~0.065m (a
-// genuinely gentle tap), 3.6 m/s rolls ~2.36m (clears hole 1's 2.2m with
-// real margin).
+// genuinely gentle tap), 8.0 m/s rolls ~5.31m (comfortably one-putts the
+// shorter/par-3 holes; the longer par-4/par-5 holes stay legitimately
+// multi-stroke by design, matching their own par values). Derived from
+// the table's own top measured entry, not a separate guessed constant --
+// the earlier version's _MAX_DISTANCE was a hardcoded 2.3592 that didn't
+// even match the table it was supposedly summarizing.
 const _MIN_DISTANCE = _SPEED_TO_DISTANCE[0][1];
-const _MAX_DISTANCE = 2.3592;
+const _MAX_DISTANCE = _SPEED_TO_DISTANCE[_SPEED_TO_DISTANCE.length - 1][1];
 
 function distanceToSpeed(targetDistance: number): number {
   const table = _SPEED_TO_DISTANCE;

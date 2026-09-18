@@ -21,6 +21,12 @@ export const SOUND_URLS = {
   uiConfirm: '/audio/ui_confirm.wav',
   roundComplete: '/audio/round_complete.wav',
   ambientLoop: '/audio/ambient_loop.wav',
+  // Two new clips (the other 9 above are the original PyBullet-era set,
+  // recovered byte-for-byte from git history -- see this file's own
+  // comment). These didn't exist before; synthesized fresh with the same
+  // procedural, not-downloaded approach via scripts/generate-new-sfx.mjs.
+  robotGlide: '/audio/robot_glide.wav', // the between-strokes glide (input.ts's 'moving' phase) was silent before
+  splash: '/audio/splash.wav', // hole 8's water hazard ("The Beam")
 } as const;
 
 export type SoundName = keyof typeof SOUND_URLS;

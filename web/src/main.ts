@@ -132,7 +132,7 @@ controls.dampingFactor = 0.08;
 controls.enableZoom = true; // scroll / pinch
 controls.enablePan = true; // right-drag / two-finger drag
 controls.minDistance = 0.2;
-controls.maxDistance = 20; // the longest hole (The Gauntlet, 5.2m) needs real room to zoom out
+controls.maxDistance = 26; // the longest hole (The Finale, a multi-segment ~6.3m par 5) needs real room to zoom out
 controls.maxPolarAngle = Math.PI * 0.49; // stop just short of going under the ground plane
 controls.update();
 
