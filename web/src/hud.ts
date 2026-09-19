@@ -7,7 +7,7 @@
  * of that applies -- one window, real fonts, real CSS layout.
  */
 import type { Color } from 'three';
-import type { HoleBest } from './scores';
+import { type HoleBest, relativeParLabel } from './scores';
 import type { Hole } from './course';
 
 export class HudPanel {
@@ -120,7 +120,7 @@ export class HudPanel {
       <div class="hole-intro-card">
         <div class="hole-intro-number">Hole ${holeNumber} / ${totalHoles}</div>
         <div class="hole-intro-name">${name}</div>
-        <div class="hole-intro-detail">${difficulty} &ndash; Par ${par}</div>
+        <div class="hole-intro-detail">${difficultySpan(difficulty)} &ndash; Par ${par}</div>
       </div>
     `;
     this.holeIntroEl.style.visibility = 'visible';
@@ -145,8 +145,7 @@ export class HudPanel {
     const rows = holes
       .map((hole, i) => {
         const s = strokes[i] ?? 0;
-        const diff = s - hole.par;
-        const diffText = diff === 0 ? 'E' : diff > 0 ? `+${diff}` : `${diff}`;
+        const diffText = relativeParLabel(s - hole.par);
         return `<div class="summary-row">
           <span class="summary-hole-name">${i + 1}. ${hole.name}</span>
           <span class="summary-hole-strokes">${s} <span class="summary-hole-diff">(${diffText})</span></span>
@@ -177,6 +176,7 @@ export class HudPanel {
     strokes: number,
     elapsedSeconds: number,
     best: HoleBest | null,
+    roundScoreLabel: string,
   ) {
     const minutes = Math.floor(elapsedSeconds / 60);
     const seconds = Math.floor(elapsedSeconds % 60)
@@ -186,8 +186,9 @@ export class HudPanel {
       ? `Best: ${best.bestStrokes} strokes / ${best.bestTime.toFixed(1)}s`
       : 'Best: --';
     this.headerEl.innerHTML =
-      `<div class="hud-title">${name} (${difficulty}) &ndash; Par ${par}</div>` +
+      `<div class="hud-title">${name} (${difficultySpan(difficulty)}) &ndash; Par ${par}</div>` +
       `<div>Strokes: ${strokes}&nbsp;&nbsp;&nbsp;Time: ${minutes}:${seconds}</div>` +
+      (roundScoreLabel ? `<div class="hud-round">${roundScoreLabel}</div>` : '') +
       `<div class="hud-best">${bestLine}</div>`;
   }
 
@@ -225,4 +226,14 @@ export class HudPanel {
 
 function colorToCss(color: Color): string {
   return `rgb(${Math.round(color.r * 255)}, ${Math.round(color.g * 255)}, ${Math.round(color.b * 255)})`;
+}
+
+/** Wraps a difficulty word in a colored span (green/amber/red for
+ * easy/medium/hard) -- `difficulty` is always exactly one of `Hole`'s
+ * literal union values, so it doubles safely as the CSS class suffix. The
+ * power bar already color-codes by value elsewhere in this same HUD; this
+ * just applies that same idea to the one other place severity is shown as
+ * plain, uncoded text. */
+function difficultySpan(difficulty: string): string {
+  return `<span class="difficulty-${difficulty}">${difficulty}</span>`;
 }

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { HOLES, STAGE_TEE_XY, walkSegments, holeWorldPosition, resolvePathFraction, cameraFraming } from '../../src/coursePath';
+import { safeObstacleLength, safeSandRadius, safeIslandRadius, safeWindmillBladeHalfLength } from '../../src/hazards';
 
 describe('HOLES roster', () => {
   it('has exactly 9 holes', () => {
@@ -88,6 +89,49 @@ describe('HOLES roster', () => {
       const hole = HOLES.find((h) => h.name === name)!;
       const distinctAngles = new Set(hole.segments.map((s) => s.angleDeg));
       expect(distinctAngles.size).toBe(1);
+    }
+  });
+});
+
+// A real gap in coverage this locks in: hazards.ts's safe* clamps are
+// only ever unit-tested with arbitrary inputs (hazards.test.ts), never
+// against the roster's own actual authored obstacle data -- nothing
+// previously proved that what's written in HOLES below is really what
+// gets built, rather than something silently shrunk by a clamp without
+// anyone noticing. Every current obstacle passes today (hand-verified
+// before writing this test), so this is a pure safety net against a
+// future hole edit shipping a hazard smaller than its author intended.
+describe('every hole\'s real obstacles survive their safe-size clamp unchanged', () => {
+  it('no authored obstacle is silently shrunk by its corresponding hazards.ts clamp', () => {
+    for (const hole of HOLES) {
+      for (const ob of hole.obstacles ?? []) {
+        const { laneHalfWidth } = resolvePathFraction(hole.segments, STAGE_TEE_XY, ob.at);
+        switch (ob.shape) {
+          case 'sand': {
+            const requested = ob.radius ?? 0.2;
+            expect(safeSandRadius(requested, laneHalfWidth), `${hole.name} sand radius`).toBeCloseTo(requested, 9);
+            break;
+          }
+          case 'island': {
+            const requested = ob.radius ?? 0.15;
+            expect(safeIslandRadius(requested, laneHalfWidth), `${hole.name} island radius`).toBeCloseTo(requested, 9);
+            break;
+          }
+          case 'windmill': {
+            const requested = laneHalfWidth * (ob.gapFraction ?? 0.55);
+            expect(safeWindmillBladeHalfLength(requested, laneHalfWidth), `${hole.name} windmill blade`).toBeCloseTo(requested, 9);
+            break;
+          }
+          case 'ramp':
+            break; // spawnRamp uses laneHalfWidth directly, no clamp involved
+          default: {
+            // The un-named default case in spawnObstacle -- a cross-lane wall.
+            const lateralOffset = ob.lateralOffset ?? 0.15;
+            const requested = ob.length ?? 0.15;
+            expect(safeObstacleLength(lateralOffset, requested, laneHalfWidth), `${hole.name} wall length`).toBeCloseTo(requested, 9);
+          }
+        }
+      }
     }
   });
 });

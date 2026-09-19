@@ -31,6 +31,41 @@ describe('safeObstacleLength', () => {
   });
 });
 
+// Direct regression for a real, confirmed bug (found via code review, not
+// guessed): every safe* function used to compute
+// `Math.max(floor, Math.min(requested, ceiling))` directly -- on a lane
+// narrow enough that `ceiling < floor`, that composition let `floor`
+// silently win, returning a size BIGGER than the lane could safely fit
+// and defeating the entire point of the function. Dormant in the current
+// 9-hole roster (the narrowest lane carrying an obstacle is hole 6's 0.4,
+// nowhere near this), but nothing stopped a future hole from tripping it.
+describe('safe* clamps respect a tight ceiling even when it undercuts the normal floor', () => {
+  it('safeWindmillBladeHalfLength never exceeds a ceiling below its own 0.05 floor', () => {
+    // laneHalfWidth=0.16, MIN_OBSTACLE_GAP=0.13 -> true ceiling = 0.03,
+    // below the 0.05 floor. The old buggy code returned 0.05 here --
+    // bigger than the lane's own safe ceiling.
+    const result = safeWindmillBladeHalfLength(1, 0.16);
+    expect(result).toBeLessThanOrEqual(0.03 + 1e-9);
+  });
+
+  it('safeObstacleLength never exceeds a ceiling below its own 0.03 floor', () => {
+    // lateralOffset=0.02, laneHalfWidth=0.1, minGap=0.13 -> true ceiling
+    // = 0.02+0.1-0.13 = -0.01 (negative -- no size can satisfy it at all).
+    // Never returns a size above a tiny positive floor in that case, and
+    // never negative/zero either.
+    const result = safeObstacleLength(0.02, 1, 0.1);
+    expect(result).toBeGreaterThan(0);
+    expect(result).toBeLessThanOrEqual(0.03 + 1e-9);
+  });
+
+  it('still behaves exactly as before whenever the ceiling comfortably exceeds the floor', () => {
+    // Every obstacle actually shipped in HOLES lives here -- this locks in
+    // no regression for the normal, non-degenerate case.
+    expect(safeWindmillBladeHalfLength(0.22, 0.4)).toBeCloseTo(0.22, 9);
+    expect(safeSandRadius(0.18, 0.5)).toBeCloseTo(0.18, 9);
+  });
+});
+
 describe('safeIslandRadius / safeSandRadius / safeWindmillBladeHalfLength', () => {
   const laneHalfWidth = 0.4;
   for (const [name, fn] of [

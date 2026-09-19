@@ -25,24 +25,45 @@ import type { Obstacle, HoleSegment } from './coursePath';
 
 export const MIN_OBSTACLE_GAP = 0.13; // meters -- guaranteed clear width on the open side of every obstacle
 
+/** Clamps `requested` into [floor, ceiling] -- EXCEPT `ceiling` always
+ * wins when the two conflict, instead of the naive
+ * `Math.max(floor, Math.min(requested, ceiling))` every caller below used
+ * to compute directly. A real, previously undetected bug: on a lane
+ * narrow enough that `ceiling < floor` (nothing in the current 9-hole
+ * roster, but nothing stopped a future hole from authoring one -- see
+ * hazards.test.ts's own regression test), that naive composition lets
+ * `floor` silently override a TIGHTER `ceiling`, returning an obstacle
+ * bigger than the lane can safely fit -- defeating the entire point of a
+ * function whose only job is guaranteeing MIN_OBSTACLE_GAP regardless of
+ * input. `ceiling` is floored at a tiny positive value first so the
+ * result is never degenerate (zero/negative), then `floor` itself is
+ * capped to never exceed it -- the gap guarantee always wins over the
+ * "looks like a real obstacle" minimum size, not the other way around.
+ */
+function clampSafeSize(requested: number, floor: number, ceiling: number): number {
+  const safeCeiling = Math.max(0.01, ceiling);
+  const effectiveFloor = Math.min(floor, safeCeiling);
+  return Math.max(effectiveFloor, Math.min(requested, safeCeiling));
+}
+
 export function safeObstacleLength(lateralOffset: number, requestedLength: number, laneHalfWidth: number, minGap = MIN_OBSTACLE_GAP): number {
   const maxLength = Math.abs(lateralOffset) + laneHalfWidth - minGap;
-  return Math.max(0.03, Math.min(requestedLength, maxLength));
+  return clampSafeSize(requestedLength, 0.03, maxLength);
 }
 
 export function safeIslandRadius(requestedRadius: number, laneHalfWidth: number, minGap = MIN_OBSTACLE_GAP): number {
   const maxRadius = laneHalfWidth - minGap;
-  return Math.max(0.05, Math.min(requestedRadius, maxRadius));
+  return clampSafeSize(requestedRadius, 0.05, maxRadius);
 }
 
 export function safeSandRadius(requestedRadius: number, laneHalfWidth: number, minGap = MIN_OBSTACLE_GAP): number {
   const maxRadius = laneHalfWidth - minGap;
-  return Math.max(0.05, Math.min(requestedRadius, maxRadius));
+  return clampSafeSize(requestedRadius, 0.05, maxRadius);
 }
 
 export function safeWindmillBladeHalfLength(requestedHalfLength: number, laneHalfWidth: number, minGap = MIN_OBSTACLE_GAP): number {
   const maxHalfLength = laneHalfWidth - minGap;
-  return Math.max(0.05, Math.min(requestedHalfLength, maxHalfLength));
+  return clampSafeSize(requestedHalfLength, 0.05, maxHalfLength);
 }
 
 export interface SandZone {

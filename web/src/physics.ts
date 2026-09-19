@@ -55,7 +55,12 @@ export function createWorld(): RAPIER.World {
 let accumulator = 0;
 const MAX_STEPS_PER_FRAME = 8;
 
-export function stepWorld(world: RAPIER.World, deltaSeconds: number) {
+/** Returns the number of real `world.step()` calls this call actually
+ * made -- not used by main.ts's own render loop (which only cares about
+ * the side effect), but lets tests observe the accumulator's real
+ * behavior (see tests/physics/stepWorld.test.ts) without reaching into
+ * this module's otherwise-private state. */
+export function stepWorld(world: RAPIER.World, deltaSeconds: number): number {
   accumulator += deltaSeconds;
   let steps = 0;
   while (accumulator >= TIMESTEP && steps < MAX_STEPS_PER_FRAME) {
@@ -63,6 +68,23 @@ export function stepWorld(world: RAPIER.World, deltaSeconds: number) {
     accumulator -= TIMESTEP;
     steps++;
   }
+  // A real, confirmed bug: MAX_STEPS_PER_FRAME caps how much simulated
+  // time a single call can CONSUME, but nothing capped how much
+  // `accumulator` could HOLD. main.ts's own delta is separately capped at
+  // 0.25s specifically to stop a backgrounded tab's resume from dumping a
+  // huge value in here -- but that only defends against a single spike.
+  // Traced by hand: any SUSTAINED stretch of frames slower than ~30fps
+  // (8 steps * TIMESTEP) adds more real time per frame than this function
+  // can ever consume, so `accumulator` would grow without limit for the
+  // whole stretch, and only drains back down at a fixed ~1-step-per-frame
+  // rate once normal speed resumes -- a multi-second backlog could take
+  // many seconds of apparently-normal play to fully unwind, during which
+  // the ball's simulated motion visibly lags behind real time. Clamped
+  // here the same way main.ts's own delta cap already discards excess
+  // wall-clock time rather than queuing it indefinitely.
+  const maxHeld = TIMESTEP * MAX_STEPS_PER_FRAME;
+  if (accumulator > maxHeld) accumulator = maxHeld;
+  return steps;
 }
 
 /** Reports every collider pair that *started* touching since the last

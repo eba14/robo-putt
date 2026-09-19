@@ -16,7 +16,9 @@ import {
 import { SwingController, positionStance, computeStanceTransform } from './swing';
 import { HudPanel } from './hud';
 import { AimVisuals } from './aimline';
-import { type ScoreData, loadScores, saveScores, updateHoleIfBetter } from './scores';
+import {
+  type ScoreData, loadScores, saveScores, updateHoleIfBetter, relativeParLabel, scoringTerm, scoringColor,
+} from './scores';
 import { AudioManager } from './audio';
 
 // --- key state -------------------------------------------------------
@@ -52,13 +54,19 @@ function wrapAngle(a: number): number {
 }
 
 // Real-time-equivalent rates, derived from game.py's per-simulation-step
-// (240Hz) constants -- angleOffset += 0.02 rad/step -> 4.8 rad/s; power's
-// held-ramp step = min(0.012, 0.0015 + heldSteps*0.00004)/step -> the same
-// curve scaled to a per-second rate below.
+// (240Hz) constants -- angleOffset += 0.02 rad/step -> 4.8 rad/s.
 const AIM_RATE = 4.8; // rad/s
-const POWER_MIN_RATE = 0.36; // /s
+// Retuned from the original 0.36/2.304 -- confirmed directly by solving
+// power(t) = 0.01 + POWER_MIN_RATE*t + 0.5*POWER_RAMP*t^2 = 1 that the old
+// constants filled the bar 0->100% in ~0.78s, well under a second, making
+// the bar effectively binary (empty or full) for anything but a very
+// precisely-timed release -- POWER_MAX_RATE (2.88/s) was never even
+// reached before hitting the 1.0 ceiling on a single hold. These values
+// solve the same equation to ~1.9s, a real window to release at an
+// intended power instead of racing a near-instant fill.
+const POWER_MIN_RATE = 0.15; // /s
 const POWER_MAX_RATE = 2.88; // /s
-const POWER_RAMP = 2.304; // /s^2
+const POWER_RAMP = 0.4; // /s^2
 
 // How fast the robot's base can physically turn to face a new aim
 // direction, in radians/second -- direct response to user feedback that
@@ -261,6 +269,7 @@ export class RoundController {
         this.strokes,
         elapsed,
         best,
+        this.roundScoreLabel(),
       );
     }
 
@@ -297,6 +306,20 @@ export class RoundController {
         break;
     }
     clearTriggered();
+  }
+
+  /** "E thru 3" / "+2 thru 5" -- how the round is going across the holes
+   * actually finished so far, not counting the one in progress (standard
+   * golf convention: a live score only moves once you hole out). Previously
+   * this number only existed at the very end (hud.ts's round summary) --
+   * the in-hole HUD never showed it during play at all. Empty on hole 1
+   * before anything's been completed, which setHeader treats as "omit the
+   * line entirely" rather than showing a meaningless "E thru 0". */
+  private roundScoreLabel(): string {
+    if (this.roundStrokes.length === 0) return '';
+    const strokesSoFar = this.roundStrokes.reduce((sum, s) => sum + s, 0);
+    const parSoFar = HOLES.slice(0, this.roundStrokes.length).reduce((sum, h) => sum + h.par, 0);
+    return `Round: ${relativeParLabel(strokesSoFar - parSoFar)} thru ${this.roundStrokes.length}`;
   }
 
   /** Advances the water shader's time uniform (see hazards.ts's
@@ -457,8 +480,14 @@ export class RoundController {
       this.scoreData = updateHoleIfBetter(this.scoreData, this.hole.name, this.strokes, elapsed);
       saveScores(this.scoreData);
 
+      // Real golf scoring language instead of a flat "SUNK!" regardless of
+      // how many strokes it took -- see scores.ts's scoringTerm/scoringColor.
+      const term = scoringTerm(this.strokes, this.hole.par).toUpperCase();
+      const bannerText = wasNewBest ? `${term}! New best!` : `${term}!`;
+      const bannerColor = scoringColor(this.strokes, this.hole.par);
+
       sinkBall(this.ball, this.built.holeXY, () => {
-        this.hud.showBanner(wasNewBest ? 'SUNK! New best!' : 'SUNK!', '#4ade80');
+        this.hud.showBanner(bannerText, bannerColor);
         setTimeout(() => {
           this.hud.clearBanner();
           this.advanceToNextHole();
@@ -508,7 +537,17 @@ export class RoundController {
   private handleOutOfBounds() {
     this.restElapsed = 0;
     this.hasMoved = false;
-    this.strokes += 1;
+    // A real, confirmed bug (found via a live trace, not guessed): the
+    // stroke that reaches exactly MAX_STROKES can ALSO go out of bounds
+    // (this function is reached from updateSettling's OOB check, which
+    // runs before its own MAX_STROKES check further down -- that check
+    // only guards the "ball came to rest normally" branch). The +1 OOB
+    // penalty below then pushes strokes to MAX_STROKES+1 before this
+    // function's own cap check ever gets a chance to catch it, so the
+    // recorded/displayed total can exceed the documented ceiling by one.
+    // Clamped so strokes can never actually stroke past MAX_STROKES,
+    // regardless of which check reaches it first.
+    this.strokes = Math.min(this.strokes + 1, MAX_STROKES);
 
     if (this.strokes >= MAX_STROKES) {
       this.phase = 'sunk';
@@ -592,6 +631,19 @@ export class RoundController {
       this.hud.clearPrompt();
       this.hud.clearPower();
       this.hud.showRoundSummary(HOLES, this.roundStrokes);
+      // A real, confirmed bug: teardownHole above just removed the
+      // fairway body the ball was resting on, and unlike every OTHER exit
+      // path in this file (the non-final branch below, handleOutOfBounds,
+      // restartRound), this one never resets the ball -- main.ts's render
+      // loop calls stepWorld/syncMeshes every frame regardless of phase,
+      // with no floor left under it and gravity still integrating, so the
+      // ball free-falls indefinitely for as long as the player lingers on
+      // the (translucent, not opaque -- see style.css's #round-summary)
+      // summary screen. setEnabled(false) stops Rapier from simulating it
+      // at all until restartRound re-enables it, rather than just
+      // resetting its position once and letting it immediately resume
+      // falling from nowhere to land on.
+      this.ball.body.setEnabled(false);
       return;
     }
 
@@ -629,6 +681,7 @@ export class RoundController {
     this.hole = HOLES[0];
     this.built = buildHole(this.world, this.scene, this.hole, STAGE_TEE_XY);
     this.ballXY = [...STAGE_TEE_XY];
+    this.ball.body.setEnabled(true); // undoes advanceToNextHole's round-complete freeze
     this.ball.body.setTranslation({ x: STAGE_TEE_XY[0], y: BALL_SPAWN_Y, z: STAGE_TEE_XY[1] }, true);
     this.ball.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
     this.ball.body.setAngvel({ x: 0, y: 0, z: 0 }, true);

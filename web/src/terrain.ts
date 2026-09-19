@@ -163,17 +163,10 @@ export function buildHillySegment(
       colors[ci++] = brightness;
     }
   }
-  // Wound so computeVertexNormals() produces normals pointing +Y (up).
-  // A real, confirmed bug (direct data, not a guess): the original
-  // winding (a,b,d, a,d,c) produced normals pointing -Y (into the
-  // ground) at EVERY sampled vertex, checked directly via the browser's
-  // actual BufferGeometry data. DoubleSide was masking most of this (the
-  // shader flips the normal for back-facing fragments), but not
-  // reliably everywhere, which is what the "dark patch" reported over
-  // several rounds of feedback actually was -- nothing to do with
-  // shadows, self-shadowing, or emissive lighting, all of which were
-  // real changes that had no effect because they weren't the real
-  // problem. Reversing the winding here fixes it at the actual source.
+  // Wound so a geometric computeVertexNormals() WOULD produce normals
+  // pointing +Y -- kept correct on principle (collision-adjacent code,
+  // and DoubleSide was papering over the old reversed winding, not
+  // reliably everywhere) even though normals are overridden below.
   const indices: number[] = [];
   for (let col = 0; col < WIDTH_SEGS; col++) {
     for (let row = 0; row < LENGTH_SEGS; row++) {
@@ -188,7 +181,25 @@ export function buildHillySegment(
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geometry.setIndex(indices);
-  geometry.computeVertexNormals();
+  // Flat (straight-up) normals instead of geometry.computeVertexNormals()
+  // -- a deliberate choice, not an oversight. Real per-facet normals make
+  // Lambertian shading genuinely direction-dependent: whichever facet
+  // happens to face away from the sun goes dark, and WHICH facet that is
+  // depends on this segment's heading (angleDeg) relative to the sun's
+  // fixed world direction. Confirmed directly: hole 4's hill (angleDeg
+  // -8) reads cleanly from its default camera, but hole 9's hill
+  // (angleDeg 0) -- identical bumpHeight() shape, different heading --
+  // showed a real dark crescent from the tee-side view that wasn't there
+  // from the far side, i.e. the SAME mesh code produced a visible bug on
+  // one hole and not the other purely because of orientation. Flat
+  // normals mean every facet gets the exact same light exposure as its
+  // flat, uncontroversial neighbor segments regardless of heading or
+  // camera position -- the vertex-color height tint above becomes the
+  // ONLY source of "this is raised terrain," which is angle-independent
+  // by construction instead of by luck.
+  const normals = new Float32Array(vertsPerRow * vertsPerCol * 3);
+  for (let i = 1; i < normals.length; i += 3) normals[i] = 1;
+  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   // A clone, not the shared module-level material itself -- DoubleSide
   // isn't worth hand-verifying a grid's winding against (same pragmatic
   // call the ramp wedge's own material already makes for the identical

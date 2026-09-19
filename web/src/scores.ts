@@ -62,3 +62,35 @@ export function updateHoleIfBetter(data: ScoreData, holeName: string, strokes: n
   }
   return data;
 }
+
+/** "E" / "+N" / "-N" -- the compact relative-to-par label used throughout
+ * the HUD (per-hole summary rows, the live running score). Pulled out as
+ * its own function so there's exactly one place that formatting lives,
+ * instead of the same three-way ternary copy-pasted at every call site. */
+export function relativeParLabel(diff: number): string {
+  return diff === 0 ? 'E' : diff > 0 ? `+${diff}` : `${diff}`;
+}
+
+/** Real golf scoring language for the sunk-hole banner -- previously every
+ * made putt just said "SUNK!" regardless of whether it was 2 under or 3
+ * over. Terms beyond Double Bogey fall back to a plain "+N" rather than
+ * inventing less common names (Triple Bogey etc.) nobody asked for. */
+export function scoringTerm(strokes: number, par: number): string {
+  const diff = strokes - par;
+  if (diff <= -2) return 'Eagle';
+  if (diff === -1) return 'Birdie';
+  if (diff === 0) return 'Par';
+  if (diff === 1) return 'Bogey';
+  if (diff === 2) return 'Double Bogey';
+  return relativeParLabel(diff);
+}
+
+/** Green for birdie-or-better, red for bogey-or-worse, a neutral off-white
+ * for an exact par -- the same two success/failure colors input.ts's other
+ * banners (SUNK/gave-up) already use, not a new palette. */
+export function scoringColor(strokes: number, par: number): string {
+  const diff = strokes - par;
+  if (diff <= -1) return '#4ade80';
+  if (diff === 0) return '#e5e7eb';
+  return '#f87171';
+}
