@@ -1,0 +1,164 @@
+import { describe, it, expect } from 'vitest';
+import { HOLES, STAGE_TEE_XY, walkSegments, holeWorldPosition, resolvePathFraction, cameraFraming } from '../../src/coursePath';
+
+describe('HOLES roster', () => {
+  it('has exactly 9 holes', () => {
+    expect(HOLES.length).toBe(9);
+  });
+
+  it('matches the required par sequence exactly (4,4,4,4,3,4,5,3,5)', () => {
+    expect(HOLES.map((h) => h.par)).toEqual([4, 4, 4, 4, 3, 4, 5, 3, 5]);
+  });
+
+  it('every hole has a unique name', () => {
+    const names = HOLES.map((h) => h.name);
+    expect(new Set(names).size).toBe(names.length);
+  });
+
+  it('never puts hills terrain on the tee or cup segment (buildHole enforces this at runtime -- verify the data itself never triggers it)', () => {
+    for (const hole of HOLES) {
+      expect(hole.segments[0].terrain).not.toBe('hills');
+      expect(hole.segments[hole.segments.length - 1].terrain).not.toBe('hills');
+    }
+  });
+
+  it('a hole with two cross-lane walls flanking a windmill puts them on OPPOSITE sides (a real slalom, not a hazard a player can skip by hugging one edge)', () => {
+    // Direct regression for a confirmed design bug: The Gauntlet's two
+    // walls originally both had the same positive lateralOffset, so a
+    // ball could just stay on the untouched side the entire way and
+    // never have to engage the windmill at all.
+    const hole = HOLES.find((h) => h.name === 'The Gauntlet')!;
+    const walls = (hole.obstacles ?? []).filter((o) => !o.shape); // the default case is a cross-lane wall
+    expect(walls.length).toBeGreaterThanOrEqual(2);
+    const signs = walls.map((w) => Math.sign(w.lateralOffset ?? 0));
+    expect(new Set(signs).size).toBeGreaterThan(1);
+  });
+
+  it('every obstacle fraction is within [0, 1]', () => {
+    for (const hole of HOLES) {
+      for (const ob of hole.obstacles ?? []) {
+        expect(ob.at).toBeGreaterThanOrEqual(0);
+        expect(ob.at).toBeLessThanOrEqual(1);
+      }
+    }
+  });
+
+  it('every segment has a positive length and a sane lane half-width', () => {
+    for (const hole of HOLES) {
+      for (const seg of hole.segments) {
+        expect(seg.length).toBeGreaterThan(0);
+        expect(seg.laneHalfWidth).toBeGreaterThan(0.1);
+        expect(seg.laneHalfWidth).toBeLessThan(1);
+      }
+    }
+  });
+
+  it('par-5 holes are the two longest, par-3 holes are the two shortest (length scales with par tier)', () => {
+    const totalLength = (h: (typeof HOLES)[number]) => h.segments.reduce((sum, s) => sum + s.length, 0);
+    const byPar = (par: number) => HOLES.filter((h) => h.par === par).map(totalLength);
+    const par5Lengths = byPar(5);
+    const par3Lengths = byPar(3);
+    const par4Lengths = byPar(4);
+    expect(Math.min(...par5Lengths)).toBeGreaterThan(Math.max(...par4Lengths));
+    expect(Math.max(...par3Lengths)).toBeLessThan(Math.min(...par4Lengths));
+  });
+
+  it('holes 1 and 2 are structurally distinct (not the same near-duplicate shape flagged before)', () => {
+    const [hole1, hole2] = HOLES;
+    // hole 1: straight, no obstacles. hole 2: a real bend (2+ segments).
+    expect(hole1.segments.length).toBe(1);
+    expect(hole2.segments.length).toBeGreaterThan(1);
+    expect(hole1.obstacles ?? []).toHaveLength(0);
+  });
+
+  it('the holes designed around a bend (Bank Shot, Chicane, Dogleg, Finale) actually bend', () => {
+    // Rolling Hills (4) and The Beam (8) are deliberately straight,
+    // multi-segment holes -- the extra segments exist for the hilly
+    // interior / the open beam, not a turn. Only assert "must bend" for
+    // the holes whose whole identity IS the bend.
+    for (const name of ['Bank Shot', 'The Chicane', 'The Dogleg', 'The Finale']) {
+      const hole = HOLES.find((h) => h.name === name)!;
+      const distinctAngles = new Set(hole.segments.map((s) => s.angleDeg));
+      expect(distinctAngles.size, `${name} should have more than one heading`).toBeGreaterThan(1);
+    }
+  });
+
+  it('Rolling Hills and The Beam are deliberately straight despite having multiple segments', () => {
+    for (const name of ['Rolling Hills', 'The Beam']) {
+      const hole = HOLES.find((h) => h.name === name)!;
+      const distinctAngles = new Set(hole.segments.map((s) => s.angleDeg));
+      expect(distinctAngles.size).toBe(1);
+    }
+  });
+});
+
+describe('walkSegments', () => {
+  it('starts at the given tee position', () => {
+    const { waypoints } = walkSegments(HOLES[0].segments, STAGE_TEE_XY);
+    expect(waypoints[0]).toEqual(STAGE_TEE_XY);
+  });
+
+  it('produces one more waypoint than there are segments', () => {
+    const hole = HOLES[6]; // The Dogleg, 2 segments
+    const { waypoints } = walkSegments(hole.segments, STAGE_TEE_XY);
+    expect(waypoints.length).toBe(hole.segments.length + 1);
+  });
+
+  it('total length equals the sum of segment lengths', () => {
+    for (const hole of HOLES) {
+      const { totalLength } = walkSegments(hole.segments, STAGE_TEE_XY);
+      const expected = hole.segments.reduce((sum, s) => sum + s.length, 0);
+      expect(totalLength).toBeCloseTo(expected, 6);
+    }
+  });
+
+  it('a single straight segment at angle 0 moves purely along +x', () => {
+    const { waypoints } = walkSegments([{ length: 2, angleDeg: 0, laneHalfWidth: 0.5 }], [0, 0]);
+    expect(waypoints[1][0]).toBeCloseTo(2, 6);
+    expect(waypoints[1][1]).toBeCloseTo(0, 6);
+  });
+});
+
+describe('holeWorldPosition', () => {
+  it('matches the last waypoint from walkSegments', () => {
+    for (const hole of HOLES) {
+      const { waypoints } = walkSegments(hole.segments, STAGE_TEE_XY);
+      const pos = holeWorldPosition(hole, STAGE_TEE_XY);
+      expect(pos).toEqual(waypoints[waypoints.length - 1]);
+    }
+  });
+});
+
+describe('resolvePathFraction', () => {
+  it('resolves t=0 to the tee and t=1 to the cup', () => {
+    const hole = HOLES[6]; // The Dogleg
+    const atStart = resolvePathFraction(hole.segments, STAGE_TEE_XY, 0);
+    const atEnd = resolvePathFraction(hole.segments, STAGE_TEE_XY, 1);
+    expect(atStart.position[0]).toBeCloseTo(STAGE_TEE_XY[0], 6);
+    expect(atStart.position[1]).toBeCloseTo(STAGE_TEE_XY[1], 6);
+    const holeXY = holeWorldPosition(hole, STAGE_TEE_XY);
+    expect(atEnd.position[0]).toBeCloseTo(holeXY[0], 6);
+    expect(atEnd.position[1]).toBeCloseTo(holeXY[1], 6);
+  });
+
+  it('a mid-fraction on a bent hole lands on one of its actual segments, not the straight-line chord', () => {
+    const hole = HOLES[6]; // The Dogleg -- a sharp bend, chord != path
+    const { angleRad } = resolvePathFraction(hole.segments, STAGE_TEE_XY, 0.25);
+    // 0.25 of the total path (5.4m) is 1.35m in -- still within segment 0
+    // (2.7m long), so the resolved angle must match segment 0's own
+    // heading (0 degrees), not some blended chord angle.
+    expect(angleRad).toBeCloseTo(0, 6);
+  });
+});
+
+describe('cameraFraming', () => {
+  it('produces a finite, above-ground camera position for every hole', () => {
+    for (const hole of HOLES) {
+      const frame = cameraFraming(hole, STAGE_TEE_XY);
+      for (const v of [...frame.position, ...frame.target]) {
+        expect(Number.isFinite(v)).toBe(true);
+      }
+      expect(frame.position[1]).toBeGreaterThan(0);
+    }
+  });
+});

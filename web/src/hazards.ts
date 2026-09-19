@@ -21,7 +21,7 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import * as palette from './palette';
 import { type CleanupHandle, yawQuaternion, addStaticBox, FAIRWAY_TOP_Y } from './geometry';
 import { trackBody } from './physics';
-import type { Obstacle } from './course';
+import type { Obstacle, HoleSegment } from './coursePath';
 
 export const MIN_OBSTACLE_GAP = 0.13; // meters -- guaranteed clear width on the open side of every obstacle
 
@@ -145,8 +145,26 @@ export function makeWaterMaterial(amplitudeScale = 1): THREE.ShaderMaterial {
       uniform vec3 uDeepColor;
       uniform vec3 uSunDirection;
       uniform vec3 uSunColor;
+      uniform float uTime;
       varying vec3 vNormal;
       varying vec3 vWorldPos;
+
+      // A genuine moving "current" texture -- three layered sine-noise
+      // bands, each traveling a different direction/speed, so no single
+      // repeat period lines up with another (same non-resonance principle
+      // as the vertex wave() above). This is pure fragment-shader color
+      // work, entirely independent of the vertex displacement's tight
+      // height budget -- confirmed directly there's zero z-fighting risk
+      // from this layer, since it never moves a single vertex. Without
+      // this the surface was a smooth, static-looking gradient -- real,
+      // but nothing about it visibly *flowed*.
+      float flow(vec2 p, float t) {
+        float n = 0.0;
+        n += sin(dot(p, vec2(1.3, 0.7)) * 7.0 + t * 0.55) * 0.5;
+        n += sin(dot(p, vec2(-0.6, 1.1)) * 11.0 - t * 0.85) * 0.32;
+        n += sin(dot(p, vec2(0.9, -1.4)) * 15.0 + t * 1.2) * 0.18;
+        return n; // roughly -1..1
+      }
 
       void main() {
         vec3 normal = normalize(vNormal);
@@ -161,6 +179,16 @@ export function makeWaterMaterial(amplitudeScale = 1): THREE.ShaderMaterial {
         // function) -- smooth and continuous is what actually reads as
         // liquid rather than patterned tile.
         vec3 lit = uDeepColor * (0.95 + 0.35 * diffuse) + uSunColor * diffuse * 0.1;
+
+        // The flowing-current texture -- a visible, moving brightness
+        // ripple layered on top of the smooth base tint, distinct from
+        // the specular sparkle below (that's a single sun-glint highlight;
+        // this is the water's own moving surface texture, visible across
+        // the whole area, not just near the glint).
+        float f = flow(vWorldPos.xz, uTime);
+        lit *= 0.9 + 0.14 * f;
+        lit += uDeepColor * 0.06 * max(f, 0.0);
+
         vec3 finalColor = mix(lit, vec3(1.0), fresnel * 0.35);
 
         // A tight, high-exponent specular sparkle -- confirmed the small
@@ -290,12 +318,20 @@ function spawnRamp(
   return { handles: [{ body, mesh }] };
 }
 
+// Exported so tests/unit/windmillHeight.test.ts can assert real overlap
+// with the ball's contact band directly from these values, instead of
+// duplicating magic numbers that could silently drift out of sync with
+// the real source -- see spawnWindmill's own comment for the bug this
+// pair fixes.
+export const WINDMILL_BLADE_Y = 0.03;
+export const WINDMILL_BLADE_HALF_HEIGHT = 0.028;
+
 function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [number, number], laneHalfWidth: number, gapFraction: number): ObstacleResult {
   const postHeight = 0.14;
   const postRadius = 0.012;
   const bladeHalfLength = safeWindmillBladeHalfLength(laneHalfWidth * gapFraction, laneHalfWidth);
   const bladeHalfThickness = 0.006;
-  const bladeHalfHeight = 0.025;
+  const bladeHalfHeight = WINDMILL_BLADE_HALF_HEIGHT;
 
   const postBody = world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(position[0], postHeight / 2, position[1]));
   world.createCollider(RAPIER.ColliderDesc.cylinder(postHeight / 2, postRadius).setFriction(0.4), postBody);
@@ -309,7 +345,16 @@ function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [numbe
   // specifically because Bullet had no simpler "just spin forever"
   // primitive for an unattached body). Rapier integrates a kinematic-
   // velocity body's motion every step automatically once set.
-  const bladeY = postHeight - bladeHalfHeight;
+  //
+  // A real, confirmed bug (not a perception issue) in the original
+  // version: bladeY sat at postHeight - bladeHalfHeight = 0.115, so the
+  // blade spanned y=0.09-0.14 -- the ball's own contact band (its
+  // resting center is BALL_SPAWN_Y=0.023, radius 0.02, so it spans
+  // 0.003-0.043) never overlapped that AT ALL. The blade was spinning
+  // the whole time, just entirely above where any ball could ever be --
+  // a purely decorative prop, not a real obstacle. Lowered here so the
+  // blade actually sweeps through the ball's real height band.
+  const bladeY = WINDMILL_BLADE_Y;
   const bladeBody = world.createRigidBody(
     RAPIER.RigidBodyDesc.kinematicVelocityBased().setTranslation(position[0], bladeY, position[1]),
   );
@@ -359,7 +404,11 @@ export function spawnObstacle(
     case 'sand':
       return spawnSand(scene, obPos, laneHalfWidth, obstacle.radius ?? 0.2);
     case 'ramp':
-      return spawnRamp(world, scene, obPos, laneAngle, laneHalfWidth, obstacle.horizontalRun ?? 0.14, obstacle.height ?? 0.03);
+      // height default raised 0.03 -> 0.045 (verified via an isolated
+      // Rapier climb test first, not guessed -- a moderate 1.8 m/s putt
+      // still clears it with real margin, a gentle putt still doesn't,
+      // same threshold character as before, just a more visible rise).
+      return spawnRamp(world, scene, obPos, laneAngle, laneHalfWidth, obstacle.horizontalRun ?? 0.14, obstacle.height ?? 0.045);
     case 'windmill':
       return spawnWindmill(world, scene, obPos, laneHalfWidth, obstacle.gapFraction ?? 0.55);
     default: {
@@ -380,60 +429,224 @@ export function spawnObstacle(
   }
 }
 
-/** Direct port of builder.py's _spawn_water_surround -- see course.ts's
- * call site for why this is purely visual (no collision/physics change
- * at all): a genuinely raised platform would need the ball spawn height,
- * STRIKE_HEIGHT, and every swing keyframe to change too, reintroducing
- * exactly the arm-reachability risk this whole project spent a long time
- * eliminating. The illusion works because the lane's own existing walls
- * (already 0.10m tall) read as "holding the green up" with nothing extra
- * needed. */
-export function spawnWaterSurround(
+// DoubleSide -- hand-built slope grids, not worth hand-verifying winding
+// against (same pragmatic call the ramp wedge/terrain grid already make).
+export const CLIFF_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.CLIFF_EARTH, roughness: 0.95, side: THREE.DoubleSide });
+const MOUND_WIDTH = 0.22; // meters -- how far outward the slope runs before meeting the water
+const MOUND_BASE_Y = 0.0015; // matches the water's own established visible height (see makeWaterMaterial's own comment)
+const MOUND_INNER_MARGIN = 0.03; // roughly the wall's own thickness -- the slope starts just past the wall, not through it
+const MOUND_RADIAL_STEPS = 4;
+
+function smoothstep(t: number): number {
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * A curved (not flat) slope panel between an inner (top) edge and an
+ * outer (bottom) edge, subdivided into a real grid on both axes -- a
+ * single flat quad here (the first version) read as a big stiff "wing"
+ * jutting out of the green, confirmed directly from a screenshot, not
+ * assumed: too large and too planar to look like terrain. Easing the
+ * height with smoothstep across the radial (top-to-bottom) steps instead
+ * of a straight linear ramp gives it a convex-then-concave hill profile,
+ * and subdividing along its own length means many small facets catch
+ * light differently instead of one flat panel reading as a single sheet.
+ * Exported -- backdrop.ts reuses this exact same technique, at a much
+ * larger scale, for the shoreline around the whole course's background
+ * lake (see spawnShoreline there for why that needed the identical fix
+ * this water-hole mound already solved: a flat edge with zero height
+ * transition reads as "water painted on top of grass" at any scale, not
+ * just a single hole's).
+ */
+export function buildSlopeGrid(
   scene: THREE.Scene,
-  midX: number,
-  midY: number,
-  teeXY: [number, number],
-  holeXY: [number, number],
-  laneLength: number,
-  laneHalfWidth: number,
+  handles: CleanupHandle[],
+  topA: [number, number], topB: [number, number], topY: number,
+  botA: [number, number], botB: [number, number], botY: number,
+  lengthSteps: number,
+  material: THREE.Material = CLIFF_MATERIAL,
+  radialSteps: number = MOUND_RADIAL_STEPS,
+) {
+  const rowLen = radialSteps + 1;
+  const positions: number[] = [];
+  for (let li = 0; li <= lengthSteps; li++) {
+    const lt = li / lengthSteps;
+    const edgeTop: [number, number] = [topA[0] + (topB[0] - topA[0]) * lt, topA[1] + (topB[1] - topA[1]) * lt];
+    const edgeBot: [number, number] = [botA[0] + (botB[0] - botA[0]) * lt, botA[1] + (botB[1] - botA[1]) * lt];
+    for (let ri = 0; ri <= radialSteps; ri++) {
+      const rt = ri / radialSteps;
+      const eased = smoothstep(rt);
+      positions.push(
+        edgeTop[0] + (edgeBot[0] - edgeTop[0]) * rt,
+        topY + (botY - topY) * eased,
+        edgeTop[1] + (edgeBot[1] - edgeTop[1]) * rt,
+      );
+    }
+  }
+  const indices: number[] = [];
+  for (let li = 0; li < lengthSteps; li++) {
+    for (let ri = 0; ri < radialSteps; ri++) {
+      const a = li * rowLen + ri;
+      const b = li * rowLen + ri + 1;
+      const c = (li + 1) * rowLen + ri;
+      const d = (li + 1) * rowLen + ri + 1;
+      indices.push(a, b, d, a, d, c);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.receiveShadow = true;
+  mesh.castShadow = true;
+  scene.add(mesh);
+  handles.push({ mesh });
+}
+
+/**
+ * Real, visible elevation for a water hole -- NOT a change to the actual
+ * fairway/ball height (that stays exactly at FAIRWAY_TOP_Y, so the baked
+ * swing keyframes/STRIKE_HEIGHT never need to change, avoiding the exact
+ * arm-reachability risk this project deliberately avoided the first time
+ * a water hole was built). Instead: a sloped, curved "cliff" mound built
+ * entirely outside the lane's own wall, from the wall's own top height
+ * (no visible seam) down to the water's existing height -- confirmed
+ * directly that a flat water plane barely above the ground plane (the
+ * original approach) reads as "water painted on top of grass," not an
+ * island, because there was never an actual visible height drop anywhere.
+ *
+ * Side strips only, along the lane's two long edges -- no end caps at the
+ * tee/cup ends. An early version added those too, but a flat (or even a
+ * curved-but-still-basically-planar) panel facing the camera nearly
+ * head-on read as an oversized "wing" jutting out of the green, confirmed
+ * directly from a screenshot after building it, not assumed. The
+ * default camera framing (course.ts's cameraFraming) looks at a hole from
+ * the side, along its own perpendicular, so the side strips are what's
+ * actually in view -- dropping the end caps removes the worst offender
+ * while keeping the real, visible elevation where it's actually seen.
+ *
+ * `enabledMask[i]` controls which of `segments` get a mound; a join next
+ * to a *disabled* neighbor (hole 8's open beam) never gets one on that
+ * side, since a mound there would visually guard exactly the gap the
+ * hazard depends on staying open.
+ */
+export function spawnIslandMound(
+  scene: THREE.Scene,
+  waypoints: [number, number][],
+  segments: HoleSegment[],
+  enabledMask: boolean[],
+  wallHeight: number,
+  withSurroundingWater: boolean,
 ): CleanupHandle[] {
   const handles: CleanupHandle[] = [];
-  const coverage = laneLength / 2 + 1.8;
-  // A real grid of vertices (not a 1x1 box face) so the shader above has
-  // something to actually displace into waves -- 64 segments across is
-  // plenty for gentle ripples at this scale without a meaningful vertex-
-  // count cost (this mesh's own onBeforeRender-free vertex shader runs on
-  // the GPU regardless).
-  const waterGeometry = new THREE.PlaneGeometry(coverage * 2, coverage * 2, 64, 64);
-  // amplitudeScale=2, not the shader's own default of 1 -- confirmed
-  // directly (a quick position-probe, not a guess) that this still stays
-  // safely inside the vertical gap between the ground plane (y=0) and the
-  // fairway's own top (y=0.003, see geometry.ts's FAIRWAY_TOP_Y) almost
-  // everywhere this water is actually visible (the border ring around the
-  // lane where nothing else occludes it) -- the original amplitudeScale=1
-  // default was a conservative first guess made before anyone had
-  // measured that gap precisely, not a hard ceiling.
-  const waterMesh = new THREE.Mesh(waterGeometry, makeWaterMaterial(2));
-  waterMesh.rotation.x = -Math.PI / 2;
-  waterMesh.position.set(midX, 0.0015, midY);
-  scene.add(waterMesh);
-  handles.push({ mesh: waterMesh });
+  // A little under the wall's own top, not exactly matching it -- close
+  // enough that there's no visible gap, but confirmed directly (a real
+  // screenshot, not a guess) that the full wall height combined with a
+  // close, low camera on a short hole made the near-side mound read as
+  // an oversized wall rather than a gentle bank.
+  const topY = wallHeight * 0.65;
+  const botY = MOUND_BASE_Y;
 
-  const dx = holeXY[0] - teeXY[0];
-  const dy = holeXY[1] - teeXY[1];
-  const perp: [number, number] = [-dy / laneLength, dx / laneLength];
-  const rockSpecs: [number, number, number][] = [
-    [0.25, 1, 0.04], [0.25, -1, 0.032], [0.55, 1, 0.028],
-    [0.55, -1, 0.045], [0.8, 1, 0.035], [0.8, -1, 0.03],
-  ];
-  for (const [t, side, radius] of rockSpecs) {
-    const rx = teeXY[0] + dx * t + perp[0] * (laneHalfWidth + 0.12) * side;
-    const ry = teeXY[1] + dy * t + perp[1] * (laneHalfWidth + 0.12) * side;
-    const rockMesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 12, 10), SHORE_ROCK_MATERIAL);
-    rockMesh.position.set(rx, radius * 0.6, ry);
-    rockMesh.castShadow = true;
-    scene.add(rockMesh);
-    handles.push({ mesh: rockMesh });
+  for (let i = 0; i < segments.length; i++) {
+    if (!enabledMask[i]) continue;
+    const seg = segments[i];
+    const a = waypoints[i];
+    const b = waypoints[i + 1];
+    const rad = Math.atan2(b[1] - a[1], b[0] - a[0]);
+    const perp: [number, number] = [-Math.sin(rad), Math.cos(rad)];
+    const innerOffset = seg.laneHalfWidth + MOUND_INNER_MARGIN;
+    const outerOffset = innerOffset + MOUND_WIDTH;
+
+    const lengthSteps = Math.max(2, Math.round(seg.length * 3));
+    for (const side of [1, -1] as const) {
+      const topA: [number, number] = [a[0] + perp[0] * innerOffset * side, a[1] + perp[1] * innerOffset * side];
+      const topB: [number, number] = [b[0] + perp[0] * innerOffset * side, b[1] + perp[1] * innerOffset * side];
+      const botA: [number, number] = [a[0] + perp[0] * outerOffset * side, a[1] + perp[1] * outerOffset * side];
+      const botB: [number, number] = [b[0] + perp[0] * outerOffset * side, b[1] + perp[1] * outerOffset * side];
+      buildSlopeGrid(scene, handles, topA, topB, topY, botA, botB, botY, lengthSteps);
+    }
+  }
+
+  if (withSurroundingWater) {
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const wp of waypoints) {
+      minX = Math.min(minX, wp[0]); maxX = Math.max(maxX, wp[0]);
+      minZ = Math.min(minZ, wp[1]); maxZ = Math.max(maxZ, wp[1]);
+    }
+    const midX = (minX + maxX) / 2;
+    const midZ = (minZ + maxZ) / 2;
+    const coverage = Math.max(maxX - minX, maxZ - minZ) / 2 + MOUND_WIDTH + 1.8;
+
+    // A real, confirmed bug fixed here: the original was a single solid
+    // disc covering the ENTIRE bounding-box area, which necessarily
+    // extended underneath the green/lane/mound itself, not just around
+    // it -- confirmed from a user screenshot showing water visibly
+    // bleeding through the green next to the sand trap. Unlike hole 8's
+    // flanking-strip bug, no amount of widening a clearance offset fixes
+    // a full disc; the water is *supposed* to be visible past the
+    // mound's own outer edge, so it has to actually exclude the area the
+    // lane/mound already occupies, not just sit numerically below it in
+    // an unavoidably thin (~3mm) vertical budget that z-fights at real
+    // camera distances regardless of exactly where within it the water
+    // sits. Built as a rectangular "picture frame" instead -- four flat
+    // panels around an axis-aligned exclusion rectangle sized to fully
+    // contain the mound's own outer footprint -- reusing the same
+    // "panels around a rectangle" shape backdrop.ts's spawnShoreline
+    // already established for the whole-course shoreline. Visually
+    // near-identical to the old disc from any angle that could already
+    // see the mound (the excluded inner area was always occluded by
+    // opaque geometry above it anyway).
+    const maxLaneHalfWidth = segments.reduce((m, s) => Math.max(m, s.laneHalfWidth), 0);
+    const reach = maxLaneHalfWidth + MOUND_INNER_MARGIN + MOUND_WIDTH + 0.05; // +0.05 margin past the mound's own outer edge
+    const exMinX = minX - reach, exMaxX = maxX + reach;
+    const exMinZ = minZ - reach, exMaxZ = maxZ + reach;
+    const outerMinX = midX - coverage, outerMaxX = midX + coverage;
+    const outerMinZ = midZ - coverage, outerMaxZ = midZ + coverage;
+
+    function waterPanel(x0: number, x1: number, z0: number, z1: number) {
+      const w = x1 - x0;
+      const d = z1 - z0;
+      if (w <= 0 || d <= 0) return;
+      const segsX = Math.max(2, Math.round(w * 6));
+      const segsZ = Math.max(2, Math.round(d * 6));
+      const geometry = new THREE.PlaneGeometry(w, d, segsX, segsZ);
+      const mesh = new THREE.Mesh(geometry, makeWaterMaterial(2));
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.set((x0 + x1) / 2, MOUND_BASE_Y, (z0 + z1) / 2);
+      scene.add(mesh);
+      handles.push({ mesh });
+    }
+
+    // Picture-frame decomposition: top/bottom panels span the FULL outer
+    // width (they cover the frame's corners too); left/right panels only
+    // need to span the height between the exclusion rectangle's own Z
+    // bounds.
+    waterPanel(outerMinX, outerMaxX, exMaxZ, outerMaxZ); // north
+    waterPanel(outerMinX, outerMaxX, outerMinZ, exMinZ); // south
+    waterPanel(outerMinX, exMinX, exMinZ, exMaxZ); // west
+    waterPanel(exMaxX, outerMaxX, exMinZ, exMaxZ); // east
+
+    for (let i = 0; i < segments.length; i++) {
+      if (!enabledMask[i]) continue;
+      const seg = segments[i];
+      const a = waypoints[i];
+      const b = waypoints[i + 1];
+      const mid: [number, number] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      const rad = Math.atan2(b[1] - a[1], b[0] - a[0]);
+      const perp: [number, number] = [-Math.sin(rad), Math.cos(rad)];
+      const rockOffset = seg.laneHalfWidth + MOUND_INNER_MARGIN + MOUND_WIDTH + 0.1;
+      for (const side of [1, -1] as const) {
+        const radius = 0.03 + ((i * 3 + (side > 0 ? 1 : 0)) % 3) * 0.012;
+        const rx = mid[0] + perp[0] * rockOffset * side;
+        const ry = mid[1] + perp[1] * rockOffset * side;
+        const rockMesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 12, 10), SHORE_ROCK_MATERIAL);
+        rockMesh.position.set(rx, MOUND_BASE_Y + radius * 0.5, ry);
+        rockMesh.castShadow = true;
+        scene.add(rockMesh);
+        handles.push({ mesh: rockMesh });
+      }
+    }
   }
 
   return handles;
@@ -450,12 +663,28 @@ export function spawnWaterSurround(
  * extreme as) the background lake's own amplitudeScale=24, since this
  * water still sits close enough to the beam's own fairway edge to want
  * some restraint.
+ *
+ * `clearanceHalfWidth` -- NOT the beam's own `laneHalfWidth` -- is what
+ * the water's inner edge actually clears. A real, confirmed bug (exact
+ * coordinate math, not a guess) in the original version: it used the
+ * beam's own half-width (0.22m for hole 8) as its clearance, but the
+ * beam's *neighboring* pad segments are far wider (0.55m) -- so the
+ * water's near edge (at 0.22m from centerline) sat well inside the wider
+ * pads' own fairway (extending to 0.55m), a real ~0.3x0.33m rectangle
+ * where transparent water at y=0.0012 sat directly under the opaque
+ * fairway at y=0.003, just 0.0018 units apart -- too thin a gap for the
+ * depth buffer to reliably resolve at real camera distances, so it
+ * z-fought in a visible blotchy patch of water showing through the
+ * green. The caller passes the max half-width across the beam and both
+ * its neighbors, guaranteeing the water clears every adjacent fairway,
+ * not just the beam's own.
  */
 export function spawnBeamWater(
   scene: THREE.Scene,
   segStart: [number, number],
   segEnd: [number, number],
   laneHalfWidth: number,
+  clearanceHalfWidth: number,
 ): CleanupHandle[] {
   const handles: CleanupHandle[] = [];
   const dx = segEnd[0] - segStart[0];
@@ -481,7 +710,7 @@ export function spawnBeamWater(
     const geometry = new THREE.PlaneGeometry(size, WATER_HALF_SPAN * 2, 48, 24);
     const mesh = new THREE.Mesh(geometry, makeWaterMaterial(9));
     mesh.quaternion.copy(meshQuat);
-    const centerOffset = laneHalfWidth + WATER_HALF_SPAN;
+    const centerOffset = clearanceHalfWidth + 0.03 + WATER_HALF_SPAN; // +0.03 margin, not flush against the clearance
     mesh.position.set(mid[0] + perp[0] * centerOffset * side, 0.0012, mid[1] + perp[1] * centerOffset * side);
     scene.add(mesh);
     handles.push({ mesh });

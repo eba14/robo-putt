@@ -19,3 +19,4 @@ export const WINDMILL_BLADE_RED = 0xcc4740;
 
 export const WATER_BLUE = 0x2f9bc9; // a bright tropical turquoise, not a dark navy
 export const SHORE_ROCK = 0x706654;
+export const CLIFF_EARTH = 0x8a6a44; // the sloped mound face a water hole's green sits on -- see hazards.ts's spawnIslandMound

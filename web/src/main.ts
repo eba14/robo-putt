@@ -43,7 +43,7 @@ import { HudPanel } from './hud';
 import { AimVisuals } from './aimline';
 import { RoundController } from './input';
 import { makeRoughTexture } from './textures';
-import { spawnBackgroundLake, spawnMountains } from './backdrop';
+import { spawnBackgroundLake, spawnMountains, spawnShoreline, GROUND_HALF_EXTENT } from './backdrop';
 import { AudioManager } from './audio';
 
 import './style.css';
@@ -171,18 +171,21 @@ const groundMaterial = new THREE.MeshStandardMaterial({
   roughness: 0.95,
   metalness: 0.0,
 });
-const ground = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), groundMaterial);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(GROUND_HALF_EXTENT * 2, GROUND_HALF_EXTENT * 2), groundMaterial);
 ground.rotation.x = -Math.PI / 2;
 ground.receiveShadow = true;
 scene.add(ground);
 
 // The wider environment -- a lake surrounding the whole course (masked by
-// `ground` above within its own 40x40 footprint, visible past its edge)
-// and a ring of distant mountains beyond that (see backdrop.ts). Built
-// once here, not per-hole -- unlike course.ts's own per-hole water hazard,
-// this sits far outside the playable area and never needs rebuilding.
+// `ground` above within its own footprint, visible past its edge), a real
+// shoreline cliff bridging that edge down to the lake (fixing "water on
+// top of grass" at the whole-course scale -- see backdrop.ts's own
+// comment), and a ring of distant mountains beyond that. Built once here,
+// not per-hole -- unlike course.ts's own per-hole water hazard, this sits
+// far outside the playable area and never needs rebuilding.
 const backgroundLake = spawnBackgroundLake(scene);
 const backgroundLakeMaterial = backgroundLake.material as THREE.ShaderMaterial;
+spawnShoreline(scene);
 spawnMountains(scene);
 
 // The mesh's own .mtl is a flat, textureless mid-gray (confirmed by

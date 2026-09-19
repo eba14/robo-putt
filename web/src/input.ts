@@ -75,7 +75,7 @@ function shortestAngleDelta(from: number, to: number): number {
   return wrapAngle(to - from);
 }
 
-const MAX_STROKES = 5; // matches game.py's MAX_STROKES -- gives up and moves on past this
+const MAX_STROKES = 10; // raised from the original 5, per direct user request -- gives up and moves on past this
 
 // How "stopped" the ball has to be, and for how long, before the robot
 // starts gliding to it -- direct user feedback: the old check (a single

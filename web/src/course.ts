@@ -1,184 +1,42 @@
 /**
- * Course layout + one-hole builder. A hole is now an ordered chain of
- * straight `HoleSegment`s (a polyline from tee to cup), not a single
- * fixed-angle lane -- what makes a real dogleg (hole 7), a chicane
- * (hole 3), and an open water "balance beam" (hole 8) possible, instead
- * of every hole being one straight rectangle at some angle.
- *
- * A hole's 2D layout coordinate (x, y) maps onto Three/Rapier's (x, z)
- * ground plane throughout this file -- y is height/up in both engines.
+ * Scene-building side of a hole -- spawns the actual Rapier colliders and
+ * Three.js meshes for a hole's segments/obstacles/cup/tee/scenery. The
+ * pure data/math half (the `Hole`/`HoleSegment` types, the `HOLES`
+ * roster, path-walking helpers, camera framing) lives in `coursePath.ts`
+ * now -- split out specifically so that half stays importable from a
+ * plain Node test with no canvas/DOM shim, since this file's own
+ * `makeFairwayTexture()` call needs a real `document`. Re-exported below
+ * so nothing else in the app needs to know about the split.
  */
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 
 import * as palette from './palette';
 import { makeFairwayTexture } from './textures';
-import { spawnObstacle, spawnWaterSurround, spawnBeamWater, type SandZone } from './hazards';
+import { spawnObstacle, spawnIslandMound, spawnBeamWater, type SandZone } from './hazards';
 import { type CleanupHandle, yawQuaternion, addStaticBox, FAIRWAY_TOP_Y } from './geometry';
 import { buildHillySegment } from './terrain';
 import { spawnScenery } from './scenery';
 import { untrackBody } from './physics';
+import {
+  type Hole, type HoleSegment, type Obstacle, HOLES, STAGE_TEE_XY, BALL_RADIUS, BALL_SPAWN_Y,
+  DEFAULT_LANE_HALF_WIDTH, walkSegments, holeWorldPosition, resolvePathFraction, cameraFraming,
+} from './coursePath';
 
-export interface Obstacle {
-  shape?: 'island' | 'sand' | 'ramp' | 'windmill';
-  at: number;
-  lateralOffset?: number;
-  length?: number;
-  radius?: number;
-  horizontalRun?: number;
-  height?: number;
-  gapFraction?: number;
-}
-
-export interface HoleSegment {
-  length: number; // meters, along this segment's own heading
-  angleDeg: number; // absolute heading (not relative to the previous segment)
-  laneHalfWidth: number;
-  walls?: boolean; // default true; false = open sides (hole 8's beam, flanked by water instead)
-  terrain?: 'flat' | 'hills'; // default 'flat' -- see terrain.ts; only valid on an interior segment
-}
-
-export interface Hole {
-  name: string;
-  segments: HoleSegment[];
-  radius: number; // cup radius
-  difficulty: 'easy' | 'medium' | 'hard';
-  par: number;
-  obstacles?: Obstacle[]; // `at` is a 0..1 fraction of the WHOLE path's length, not one segment's
-  elevated?: boolean; // cosmetic water-surround island green (no open-sided hazard)
-  hasWaterHazard?: boolean; // a segment with walls:false flanked by real water -- see input.ts's OOB handling
-}
-
-export const BALL_RADIUS = 0.02; // matches course/layout.py -- ~real golf ball radius
-export const STAGE_TEE_XY: [number, number] = [0.4, 0];
-export const DEFAULT_LANE_HALF_WIDTH = 0.5;
-
-// Where the ball's resting Y goes anywhere it's set directly (spawnBall,
-// and input.ts's per-hole reset) -- NOT a bare BALL_RADIUS. Using
-// BALL_RADIUS alone silently starts the ball embedded FAIRWAY_TOP_Y deep
-// *inside* the fairway collider. A fresh spawnBall() shrugs that off fine
-// (a brand-new body's first physics step resolves ordinary overlap
-// normally), but input.ts's setTranslation on the ball's existing
-// CCD-enabled body -- teleporting a long way in one call, same as every
-// hole transition does -- does not: confirmed directly (not assumed,
-// traced frame-by-frame) that starting already-embedded there left the
-// ball in true freefall through the floor, never regaining contact.
-// Every hole's tee sits on a flat, non-hilly segment (see buildHole's own
-// constraint below), so this single constant is still valid for every
-// hole, not just the straight ones.
-export const BALL_SPAWN_Y = FAIRWAY_TOP_Y + BALL_RADIUS;
-
-const JOIN_HALF_EXTENT_PAD = 0.02; // small floor-infill margin at each interior waypoint, see buildHole
-
-/** Walks a hole's segment chain from `teeXY`, returning every waypoint
- * (tee, each interior joint, and the cup) plus the total path length --
- * the one shared source of truth every other path-aware helper below
- * (obstacle placement, camera framing, buildHole itself) is built on. */
-function walkSegments(
-  segments: HoleSegment[],
-  teeXY: [number, number],
-): { waypoints: [number, number][]; totalLength: number } {
-  const waypoints: [number, number][] = [teeXY];
-  let cursor = teeXY;
-  let totalLength = 0;
-  for (const seg of segments) {
-    const rad = THREE.MathUtils.degToRad(seg.angleDeg);
-    const next: [number, number] = [cursor[0] + seg.length * Math.cos(rad), cursor[1] + seg.length * Math.sin(rad)];
-    waypoints.push(next);
-    cursor = next;
-    totalLength += seg.length;
-  }
-  return { waypoints, totalLength };
-}
-
-export function holeWorldPosition(hole: Hole, teeXY: [number, number] = STAGE_TEE_XY): [number, number] {
-  const { waypoints } = walkSegments(hole.segments, teeXY);
-  return waypoints[waypoints.length - 1];
-}
-
-/** Resolves a 0..1 fraction of the WHOLE path into a world position and
- * that point's local segment heading/half-width -- used for obstacle
- * placement so a wall/ramp on a bent hole orients to the segment it's
- * actually sitting on, not some single global lane angle that stopped
- * being meaningful once holes could bend. */
-function pointAndSegmentAtFraction(
-  segments: HoleSegment[],
-  teeXY: [number, number],
-  t: number,
-): { position: [number, number]; angleRad: number; laneHalfWidth: number } {
-  const { waypoints, totalLength } = walkSegments(segments, teeXY);
-  const targetDist = Math.max(0, Math.min(1, t)) * totalLength;
-  let covered = 0;
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (targetDist <= covered + seg.length || i === segments.length - 1) {
-      const localT = seg.length > 0 ? Math.min(1, Math.max(0, (targetDist - covered) / seg.length)) : 0;
-      const a = waypoints[i];
-      const b = waypoints[i + 1];
-      const position: [number, number] = [a[0] + (b[0] - a[0]) * localT, a[1] + (b[1] - a[1]) * localT];
-      return { position, angleRad: THREE.MathUtils.degToRad(seg.angleDeg), laneHalfWidth: seg.laneHalfWidth };
-    }
-    covered += seg.length;
-  }
-  // Unreachable given the loop above always returns on its last iteration.
-  const last = segments[segments.length - 1];
-  return { position: waypoints[waypoints.length - 1], angleRad: THREE.MathUtils.degToRad(last.angleDeg), laneHalfWidth: last.laneHalfWidth };
-}
-
-/** A default camera pose (position + orbit target) that frames a whole
- * hole -- an oblique 3/4 view from the side, elevated, looking at the
- * path's centroid. Scales the same way for every hole (hole 1's
- * hand-tuned framing is the reference), just off the path's total length
- * and bounding radius now instead of a single straight-line distance, so
- * a bent hole (a dogleg, a chicane) still gets pulled back far enough to
- * fit its whole shape in frame rather than only its straight-line span. */
-export function cameraFraming(
-  hole: Hole,
-  teeXY: [number, number] = STAGE_TEE_XY,
-): { position: [number, number, number]; target: [number, number, number] } {
-  const { waypoints, totalLength } = walkSegments(hole.segments, teeXY);
-  const holeXY = waypoints[waypoints.length - 1];
-
-  const centroid: [number, number] = [0, 0];
-  for (const wp of waypoints) {
-    centroid[0] += wp[0];
-    centroid[1] += wp[1];
-  }
-  centroid[0] /= waypoints.length;
-  centroid[1] /= waypoints.length;
-
-  let boundingRadius = 0;
-  for (const wp of waypoints) {
-    boundingRadius = Math.max(boundingRadius, Math.hypot(wp[0] - centroid[0], wp[1] - centroid[1]));
-  }
-
-  const overallAngle = Math.atan2(holeXY[1] - teeXY[1], holeXY[0] - teeXY[0]);
-  const perp: [number, number] = [-Math.sin(overallAngle), Math.cos(overallAngle)];
-  const maxLaneHalfWidth = hole.segments.reduce((m, s) => Math.max(m, s.laneHalfWidth), DEFAULT_LANE_HALF_WIDTH);
-
-  const REF_LANE_LENGTH = 2.2; // hole 1's -- the hand-tuned reference shot
-  const scale = Math.max(1, totalLength / REF_LANE_LENGTH);
-  const widthPad = Math.max(0, maxLaneHalfWidth - DEFAULT_LANE_HALF_WIDTH) * 1.5;
-  // At least far enough back to fit the path's own bounding radius, not
-  // just its straight-line length -- a sharp dogleg or wide chicane can
-  // have a bounding radius well past what totalLength alone would predict.
-  const lateralDist = Math.max(2.6 * scale + widthPad, boundingRadius + 1.1);
-  // Flatter than the original 1.8x -- confirmed directly (not assumed)
-  // that the steeper ratio put the camera's whole frustum below the true
-  // horizon (its topmost edge was still ~8 degrees below level), so the
-  // backdrop's lake/mountains (see backdrop.ts) were never in view by
-  // default, only reachable by manually orbiting up. This ratio puts the
-  // horizon just inside the top of frame instead, without flattening the
-  // view so much gameplay reads worse.
-  const heightDist = Math.max(1.3 * scale, boundingRadius * 0.55 + 0.8);
-
-  return {
-    position: [centroid[0] + perp[0] * lateralDist, heightDist, centroid[1] + perp[1] * lateralDist],
-    target: [centroid[0], 0.1, centroid[1]],
-  };
-}
+export type { Hole, HoleSegment, Obstacle };
+export { HOLES, STAGE_TEE_XY, BALL_RADIUS, BALL_SPAWN_Y, DEFAULT_LANE_HALF_WIDTH, holeWorldPosition, cameraFraming };
 
 const FAIRWAY_MATERIAL = new THREE.MeshStandardMaterial({ map: makeFairwayTexture(), roughness: 0.9 });
+// A flat, solid-color fill (SAME base tone as the fairway texture's own
+// average color, just no directional mowing-stripe pattern) for the
+// corner-infill patch at a genuine bend -- confirmed a real, visible
+// artifact from a user screenshot: the patch is built with an identity
+// rotation while the two segments it bridges are angled, so the
+// texture's directional stripes don't line up across the seam,
+// especially at a sharp turn (hole 7's ~88 degrees). A solid fill has no
+// orientation to clash with either segment, so there's nothing to
+// mismatch regardless of the bend angle.
+const CORNER_PATCH_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x529840, roughness: 0.9 });
 const WALL_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WOOD_RAIL, roughness: 0.8 });
 const CUP_SURROUND_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.CUP_SURROUND_GREEN, roughness: 0.85 });
 const CUP_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.CUP_BLACK, roughness: 0.6 });
@@ -225,15 +83,15 @@ export function buildHole(
   const { waypoints } = walkSegments(hole.segments, teeXY);
   const holeXY = waypoints[waypoints.length - 1];
 
+  // A real, visible elevation for water holes -- see hazards.ts's
+  // spawnIslandMound for why this is purely decorative geometry sitting
+  // OUTSIDE the fairway's own collider footprint (the ball's actual
+  // resting height/the baked swing keyframes never change). Built BEFORE
+  // the fairway/walls below so the mound's own water sits furthest back
+  // in the draw/placement order.
   if (hole.elevated) {
-    const dx = holeXY[0] - teeXY[0];
-    const dy = holeXY[1] - teeXY[1];
-    const laneLength = Math.hypot(dx, dy);
-    const maxLaneHalfWidth = hole.segments.reduce((m, s) => Math.max(m, s.laneHalfWidth), DEFAULT_LANE_HALF_WIDTH);
     handles.push(
-      ...spawnWaterSurround(
-        scene, (teeXY[0] + holeXY[0]) / 2, (teeXY[1] + holeXY[1]) / 2, teeXY, holeXY, laneLength, maxLaneHalfWidth,
-      ),
+      ...spawnIslandMound(scene, waypoints, hole.segments, hole.segments.map(() => true), WALL_HEIGHT, true),
     );
   }
 
@@ -320,15 +178,32 @@ export function buildHole(
   // the wedge, plus a connecting wall box on each side closing the exact
   // gap between where segment i's wall ends and segment i+1's wall
   // begins, whatever the bend angle actually is.
+  const JOIN_HALF_EXTENT_PAD = 0.02;
   for (let i = 1; i < waypoints.length - 1; i++) {
     const wp = waypoints[i];
     const prevSeg = hole.segments[i - 1];
     const nextSeg = hole.segments[i];
+
+    // A real, confirmed bug fixed here: this floor patch used to be built
+    // unconditionally at every interior waypoint, even where two
+    // consecutive segments are perfectly collinear (Rolling Hills' and
+    // The Finale's flat-to-hills transitions, both segments at the exact
+    // same angleDeg -- there's no bend there at all, just a terrain-type
+    // change). An axis-aligned square patch doesn't line up with an
+    // angled lane's own straight edges, so it poked a small chunk of
+    // bright fairway-textured square out past the actual walls --
+    // confirmed directly from a user screenshot ("extra green golf course
+    // grass on the outer section of the brown barriers"). A collinear
+    // join needs no patch at all: the two segments' own rectangles (or,
+    // for a hills segment, its now-zero-at-the-edge terrain -- see
+    // terrain.ts's bumpHeight taper) already meet flush with no gap.
+    if (prevSeg.angleDeg === nextSeg.angleDeg) continue;
+
     const cornerHalfWidth = Math.max(prevSeg.laneHalfWidth, nextSeg.laneHalfWidth) + JOIN_HALF_EXTENT_PAD;
     const identity = { x: 0, y: 0, z: 0, w: 1 };
     handles.push(
       addStaticBox(
-        world, scene, FAIRWAY_MATERIAL, [cornerHalfWidth, 0.01, cornerHalfWidth],
+        world, scene, CORNER_PATCH_MATERIAL, [cornerHalfWidth, 0.01, cornerHalfWidth],
         [wp[0], FAIRWAY_TOP_Y - 0.01, wp[1]], identity,
         { friction: 0.3, restitution: 0.1 },
       ),
@@ -337,6 +212,8 @@ export function buildHole(
     if (prevSeg.walls !== false && nextSeg.walls !== false) {
       const prevRad = THREE.MathUtils.degToRad(prevSeg.angleDeg);
       const nextRad = THREE.MathUtils.degToRad(nextSeg.angleDeg);
+      const prevForward: [number, number] = [Math.cos(prevRad), Math.sin(prevRad)];
+      const nextForward: [number, number] = [Math.cos(nextRad), Math.sin(nextRad)];
       const prevPerp: [number, number] = [-Math.sin(prevRad), Math.cos(prevRad)];
       const nextPerp: [number, number] = [-Math.sin(nextRad), Math.cos(nextRad)];
       for (const side of [1, -1]) {
@@ -344,14 +221,44 @@ export function buildHole(
         const p2: [number, number] = [wp[0] + nextPerp[0] * nextSeg.laneHalfWidth * side, wp[1] + nextPerp[1] * nextSeg.laneHalfWidth * side];
         const gapLen = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
         if (gapLen < 0.005) continue; // straight continuation -- nothing to bridge
-        const gapAngle = Math.atan2(p2[1] - p1[1], p2[0] - p1[0]);
-        const gapMid: [number, number] = [(p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2];
-        handles.push(
-          addStaticBox(
-            world, scene, WALL_MATERIAL, [gapLen / 2 + WALL_THICKNESS, WALL_HEIGHT / 2, WALL_THICKNESS],
-            [gapMid[0], WALL_HEIGHT / 2, gapMid[1]], yawQuaternion(gapAngle), wallOpts,
-          ),
-        );
+
+        // A real mitered corner (each wall segment continuing in ITS OWN
+        // segment's own direction up to where the two would actually
+        // meet), not one flat diagonal chamfer -- confirmed from a user
+        // screenshot that a single diagonal box across a sharp turn
+        // (hole 7's ~88 degrees) read as a stray notch rather than a
+        // clean corner. The miter point is the intersection of the two
+        // walls' own infinite lines (standard 2D line-line intersection);
+        // a near-parallel pair (the intersection shooting off far away)
+        // falls back to the old single diagonal bridge instead of
+        // producing a long stray spike.
+        const d = prevForward[0] * nextForward[1] - prevForward[1] * nextForward[0];
+        let miter: [number, number] | null = null;
+        if (Math.abs(d) > 1e-4) {
+          const t1 = ((p2[0] - p1[0]) * nextForward[1] - (p2[1] - p1[1]) * nextForward[0]) / d;
+          const candidate: [number, number] = [p1[0] + prevForward[0] * t1, p1[1] + prevForward[1] * t1];
+          if (Math.hypot(candidate[0] - wp[0], candidate[1] - wp[1]) < 2) miter = candidate;
+        }
+
+        const bridgeSegment = (a: [number, number], b: [number, number]) => {
+          const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+          if (len < 0.005) return;
+          const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+          const mid: [number, number] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+          handles.push(
+            addStaticBox(
+              world, scene, WALL_MATERIAL, [len / 2 + WALL_THICKNESS, WALL_HEIGHT / 2, WALL_THICKNESS],
+              [mid[0], WALL_HEIGHT / 2, mid[1]], yawQuaternion(ang), wallOpts,
+            ),
+          );
+        };
+
+        if (miter) {
+          bridgeSegment(p1, miter);
+          bridgeSegment(miter, p2);
+        } else {
+          bridgeSegment(p1, p2);
+        }
       }
     }
   }
@@ -364,13 +271,31 @@ export function buildHole(
   // collider's footprint and free-falls, exactly the mechanism input.ts's
   // OOB_Y handling already catches -- hole.hasWaterHazard just changes
   // the message/sound for that case (see input.ts's handleOutOfBounds).
+  // The walled pad segments flanking the beam get the same elevation
+  // mound treatment as hole 5's island green, EXCEPT along the beam's own
+  // open edge -- a mound there would visually guard exactly the gap
+  // that's supposed to stay open.
   for (let i = 0; i < hole.segments.length; i++) {
     const seg = hole.segments[i];
     if (seg.walls === false) {
       const a = waypoints[i];
       const b = waypoints[i + 1];
-      handles.push(...spawnBeamWater(scene, a, b, seg.laneHalfWidth));
+      // The water's real clearance has to account for the WIDEST of the
+      // beam and its immediate neighbors, not just the beam's own
+      // (narrower) half-width -- see spawnBeamWater's own comment for
+      // the real z-fighting bug this fixes (a wider neighboring pad's
+      // fairway extending past where the beam-width-only water started).
+      const clearanceHalfWidth = Math.max(
+        seg.laneHalfWidth,
+        hole.segments[i - 1]?.laneHalfWidth ?? 0,
+        hole.segments[i + 1]?.laneHalfWidth ?? 0,
+      );
+      handles.push(...spawnBeamWater(scene, a, b, seg.laneHalfWidth, clearanceHalfWidth));
     }
+  }
+  if (hole.hasWaterHazard) {
+    const walledMask = hole.segments.map((s) => s.walls !== false);
+    handles.push(...spawnIslandMound(scene, waypoints, hole.segments, walledMask, WALL_HEIGHT, false));
   }
 
   // Every obstacle shape is clamped (see hazards.ts) so a passable gap is
@@ -380,7 +305,7 @@ export function buildHole(
   // actually lands on (a bent hole's obstacles orient to their own local
   // segment, not one global lane angle).
   for (const obstacle of hole.obstacles ?? []) {
-    const { position, angleRad, laneHalfWidth } = pointAndSegmentAtFraction(hole.segments, teeXY, obstacle.at);
+    const { position, angleRad, laneHalfWidth } = resolvePathFraction(hole.segments, teeXY, obstacle.at);
     const perp: [number, number] = [-Math.sin(angleRad), Math.cos(angleRad)];
     const result = spawnObstacle(world, scene, obstacle, position, perp, angleRad, laneHalfWidth, WALL_HEIGHT);
     handles.push(...result.handles);
@@ -445,88 +370,3 @@ export function teardownHole(world: RAPIER.World, scene: THREE.Scene, built: Bui
     scene.remove(handle.mesh);
   }
 }
-
-// --- the 9-hole roster --------------------------------------------------
-// Par sequence 4,4,4,4,3,4,5,3,5, with real shape variety: straight
-// (1, 2, 6), a chicane S-curve (3), a hilly straight (4), a cosmetic
-// water-surround island green (5), an L-shaped dogleg (7), an open water
-// "balance beam" (8), and a long combo finale (9). Segment angles are
-// absolute headings from STAGE_TEE_XY, not relative to the previous
-// segment -- see HoleSegment's own doc comment.
-export const HOLES: Hole[] = [
-  {
-    name: 'The Long Green', difficulty: 'easy', par: 4, radius: 0.075,
-    segments: [{ length: 3.4, angleDeg: 0, laneHalfWidth: 0.55 }],
-    obstacles: [{ at: 0.6, lateralOffset: 0.22, length: 0.3 }],
-  },
-  {
-    name: 'Bank Shot', difficulty: 'easy', par: 4, radius: 0.07,
-    segments: [{ length: 3.2, angleDeg: 25, laneHalfWidth: 0.5 }],
-    obstacles: [{ at: 0.5, lateralOffset: 0.2, length: 0.28 }],
-  },
-  {
-    name: 'The Chicane', difficulty: 'medium', par: 4, radius: 0.065,
-    segments: [
-      { length: 1.9, angleDeg: 18, laneHalfWidth: 0.42 },
-      { length: 1.7, angleDeg: -24, laneHalfWidth: 0.42 },
-    ],
-    obstacles: [
-      { at: 0.22, lateralOffset: 0.16, length: 0.2 },
-      { shape: 'ramp', at: 0.52 },
-      { at: 0.78, lateralOffset: -0.16, length: 0.2 },
-    ],
-  },
-  {
-    name: 'Rolling Hills', difficulty: 'medium', par: 4, radius: 0.07,
-    segments: [
-      { length: 1.0, angleDeg: -8, laneHalfWidth: 0.55 },
-      { length: 1.8, angleDeg: -8, laneHalfWidth: 0.55, terrain: 'hills' },
-      { length: 1.0, angleDeg: -8, laneHalfWidth: 0.55 },
-    ],
-  },
-  {
-    name: 'Island Green', difficulty: 'medium', par: 3, radius: 0.08,
-    elevated: true,
-    segments: [{ length: 2.0, angleDeg: 15, laneHalfWidth: 0.5 }],
-    obstacles: [{ shape: 'sand', at: 0.75, radius: 0.18 }],
-  },
-  {
-    name: 'The Gauntlet', difficulty: 'hard', par: 4, radius: 0.06,
-    segments: [{ length: 4.0, angleDeg: 6, laneHalfWidth: 0.4 }],
-    obstacles: [
-      { at: 0.22, lateralOffset: 0.16, length: 0.2 },
-      { shape: 'windmill', at: 0.5 },
-      { at: 0.78, lateralOffset: 0.16, length: 0.2 },
-    ],
-  },
-  {
-    name: 'The Dogleg', difficulty: 'hard', par: 5, radius: 0.065,
-    segments: [
-      { length: 2.6, angleDeg: 0, laneHalfWidth: 0.5 },
-      { length: 2.6, angleDeg: 88, laneHalfWidth: 0.48 },
-    ],
-    obstacles: [{ at: 0.46, lateralOffset: 0.3, length: 0.35 }],
-  },
-  {
-    name: 'The Beam', difficulty: 'hard', par: 3, radius: 0.07,
-    hasWaterHazard: true,
-    segments: [
-      { length: 0.8, angleDeg: 0, laneHalfWidth: 0.55 },
-      { length: 1.4, angleDeg: 0, laneHalfWidth: 0.22, walls: false },
-      { length: 0.9, angleDeg: 0, laneHalfWidth: 0.55 },
-    ],
-  },
-  {
-    name: 'The Finale', difficulty: 'hard', par: 5, radius: 0.06,
-    segments: [
-      { length: 1.1, angleDeg: 0, laneHalfWidth: 0.55 },
-      { length: 1.6, angleDeg: 0, laneHalfWidth: 0.55, terrain: 'hills' },
-      { length: 1.7, angleDeg: -32, laneHalfWidth: 0.45 },
-      { length: 1.9, angleDeg: 14, laneHalfWidth: 0.4 },
-    ],
-    obstacles: [
-      { shape: 'sand', at: 0.62, radius: 0.18 },
-      { shape: 'ramp', at: 0.85 },
-    ],
-  },
-];

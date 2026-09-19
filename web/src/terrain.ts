@@ -18,20 +18,44 @@ import RAPIER from '@dimforge/rapier3d-compat';
 
 import { type CleanupHandle, FAIRWAY_TOP_Y, yawQuaternion, addStaticBox } from './geometry';
 
-const BUMP_AMPLITUDE = 0.035; // meters -- enough to visibly roll the ball off a straight line,
-                                // not so much it launches the ball airborne (well under the wall height)
+// Doubled from an original 0.035 -- direct user feedback that the hills
+// were barely perceptible ("some hills are invisible... can't see the
+// bumps well enough"). Still comfortably under WALL_HEIGHT (0.1) so a
+// crest never tops the containing wall, and the wall-following code
+// (buildHillySegment's own wall loop) re-derives its own slope from this
+// same bumpHeight() every time, so raising the amplitude doesn't
+// reintroduce the old jagged-wall problem -- the walls just tilt more.
+const BUMP_AMPLITUDE = 0.07; // meters
 
 /** u, v roughly in [-1, 1] -- u along the segment's length, v across its
  * width. A few non-resonant, non-axis-aligned sine terms (same "avoid a
  * tiled/checkerboard look" reasoning as hazards.ts's water shader), tuned
  * to produce 2-3 real rolling bumps across a segment a few meters long,
- * not high-frequency noise a ball would just average out. */
+ * not high-frequency noise a ball would just average out.
+ *
+ * A real, confirmed bug fixed here: the raw sine sum is NOT zero at
+ * u=-1/+1 (the segment's own start/end, where it meets a flat neighbor
+ * segment) -- meaning there was a genuine height DISCONTINUITY in both
+ * the collider and the mesh right at that boundary, not just a rendering
+ * artifact. Confirmed directly from a user screenshot: a hard-edged dark
+ * triangular patch exactly where "Rolling Hills"' flat lead-in meets its
+ * hilly middle segment, and a ball that could no longer be found after
+ * crossing it -- consistent with the ball catching on or dropping into a
+ * real physical seam, not a visual glitch, and made roughly twice as
+ * pronounced when BUMP_AMPLITUDE was doubled for visibility. Fixed with
+ * an envelope window ((1-u^2)^2, 0 at u=+/-1 with zero derivative there
+ * too -- a smooth taper, not a kink) that forces the terrain back to
+ * exactly flat at both of its own ends, so it always meets its flat
+ * neighbors seamlessly regardless of amplitude. */
 export function bumpHeight(u: number, v: number): number {
+  const taper = (1 - u * u) ** 2;
   return (
-    Math.sin(u * 3.1 + 0.6) * 0.5 +
-    Math.sin(v * 4.2 - 0.4) * 0.3 +
-    Math.sin((u + v * 0.7) * 2.3) * 0.35
-  ) * BUMP_AMPLITUDE;
+    (Math.sin(u * 3.1 + 0.6) * 0.5 +
+      Math.sin(v * 4.2 - 0.4) * 0.3 +
+      Math.sin((u + v * 0.7) * 2.3) * 0.35) *
+    BUMP_AMPLITUDE *
+    taper
+  );
 }
 
 const LENGTH_SEGS = 28; // subdivisions along the segment's length (local x)
@@ -110,16 +134,46 @@ export function buildHillySegment(
   const vertsPerRow = LENGTH_SEGS + 1;
   const vertsPerCol = WIDTH_SEGS + 1;
   const positions = new Float32Array(vertsPerRow * vertsPerCol * 3);
+  // Height-based vertex color -- a lighting-INDEPENDENT legibility fix.
+  // Amplitude alone (this file's earlier fix) still left the hill reading
+  // as a flat, confusing dark stain rather than a raised shape in direct
+  // user feedback -- the directional sun's own self-shadow on the slope
+  // facing away from it is large, hard-edged, and entirely dependent on
+  // which way the light happens to be facing, not something geometry
+  // alone can guarantee reads as "a bump" from every angle/lighting
+  // condition. A brightness tint baked directly into the vertex data
+  // (peaks lighter, valleys darker) reads as a real shape regardless of
+  // the sun's direction or camera angle.
+  const colors = new Float32Array(vertsPerRow * vertsPerCol * 3);
   let vi = 0;
+  let ci = 0;
   for (let col = 0; col < vertsPerCol; col++) {
     const v = (col / WIDTH_SEGS) * 2 - 1;
     for (let row = 0; row < vertsPerRow; row++) {
       const u = (row / LENGTH_SEGS) * 2 - 1;
+      const h = bumpHeight(u, v);
       positions[vi++] = u * halfLength;
-      positions[vi++] = FAIRWAY_TOP_Y + bumpHeight(u, v);
+      positions[vi++] = FAIRWAY_TOP_Y + h;
       positions[vi++] = v * halfWidth;
+
+      const t = Math.max(-1, Math.min(1, h / BUMP_AMPLITUDE));
+      const brightness = 1 + t * 0.4; // peaks ~40% brighter, valleys ~40% darker
+      colors[ci++] = brightness;
+      colors[ci++] = brightness;
+      colors[ci++] = brightness;
     }
   }
+  // Wound so computeVertexNormals() produces normals pointing +Y (up).
+  // A real, confirmed bug (direct data, not a guess): the original
+  // winding (a,b,d, a,d,c) produced normals pointing -Y (into the
+  // ground) at EVERY sampled vertex, checked directly via the browser's
+  // actual BufferGeometry data. DoubleSide was masking most of this (the
+  // shader flips the normal for back-facing fragments), but not
+  // reliably everywhere, which is what the "dark patch" reported over
+  // several rounds of feedback actually was -- nothing to do with
+  // shadows, self-shadowing, or emissive lighting, all of which were
+  // real changes that had no effect because they weren't the real
+  // problem. Reversing the winding here fixes it at the actual source.
   const indices: number[] = [];
   for (let col = 0; col < WIDTH_SEGS; col++) {
     for (let row = 0; row < LENGTH_SEGS; row++) {
@@ -127,52 +181,85 @@ export function buildHillySegment(
       const b = col * vertsPerRow + row + 1;
       const c = (col + 1) * vertsPerRow + row;
       const d = (col + 1) * vertsPerRow + row + 1;
-      indices.push(a, b, d, a, d, c);
+      indices.push(a, d, b, a, c, d);
     }
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geometry.setIndex(indices);
   geometry.computeVertexNormals();
   // A clone, not the shared module-level material itself -- DoubleSide
   // isn't worth hand-verifying a grid's winding against (same pragmatic
   // call the ramp wedge's own material already makes for the identical
   // reason), but mutating the passed-in instance would silently flip
-  // every flat fairway segment's material to DoubleSide too.
-  const meshMaterial = material.clone();
+  // every flat fairway segment's material to DoubleSide too. vertexColors
+  // multiplies against the existing fairway texture, so the mowing-stripe
+  // pattern is preserved, just tinted brighter/darker by height.
+  const meshMaterial = material.clone() as THREE.MeshStandardMaterial;
   meshMaterial.side = THREE.DoubleSide;
+  meshMaterial.vertexColors = true;
+  // A flat emissive floor so a slope facing away from the sun never reads
+  // as a hard dark patch against the rest of the (flat, uniformly lit)
+  // course, on top of the height-based vertex tinting above.
+  meshMaterial.emissive = new THREE.Color(0x2a5522);
+  meshMaterial.emissiveIntensity = 1;
   const mesh = new THREE.Mesh(geometry, meshMaterial);
   mesh.position.set(center[0], 0, center[1]);
   mesh.quaternion.set(rotation.x, rotation.y, rotation.z, rotation.w);
   mesh.receiveShadow = true;
-  mesh.castShadow = true;
+  // NOT castShadow -- a raised, undulating mesh casting a shadow onto
+  // its own lower-lying parts is real and correct once the winding fix
+  // above is in place, but reads as visually busy for a small gameplay
+  // feature at this scale; still receives shadows from the robot/trees.
+  mesh.castShadow = false;
   scene.add(mesh);
   handles.push({ body, mesh });
 
-  // --- walls that step down to follow the terrain -----------------------
-  // A handful of short addStaticBox pieces sampled along the segment's
-  // length, each sitting at the terrain's actual local height at its own
-  // position -- a single flat wall the height of the fairway's nominal top
-  // would either float above a dip (leaving a gap under it) or sit buried
-  // in a rise (an invisible ledge). Reuses the same primitive every other
-  // wall in this codebase already uses, just more of them.
-  const WALL_SAMPLES = 6;
+  // --- walls that step down AND tilt to follow the terrain --------------
+  // Two real bugs in the original version of this loop, both confirmed by
+  // direct user feedback ("the brown barriers are too over-extended," a
+  // terribly flawed design): only 6 flat, LEVEL chunks per side meant (a)
+  // a real height jump between adjacent samples wherever the terrain
+  // changed quickly, reading as a jagged, sometimes-overlapping staircase
+  // instead of a wall, and (b) each piece sat level regardless of the
+  // ground's actual slope under it, so a piece on a steep stretch visibly
+  // floated above the dip on one end and buried into the rise on the
+  // other. Fixed with many more, much smaller samples (the height jump
+  // between neighbors shrinks to near nothing) AND a real pitch tilt per
+  // piece, derived from bumpHeight's own local slope and composed with
+  // the segment's existing yaw via explicit quaternion multiplication
+  // (tilt first/local, yaw second/world) -- the same tilt-then-yaw
+  // composition already established in swing.ts/hazards.ts, not naive
+  // Euler axis stacking.
+  const WALL_SAMPLES = 22;
   const perp: [number, number] = [-Math.sin(angleRad), Math.cos(angleRad)];
   const forward: [number, number] = [Math.cos(angleRad), Math.sin(angleRad)];
   const sampleHalfLen = halfLength / WALL_SAMPLES;
-  for (let side = -1; side <= 1; side += 2) {
+  const yawQuat = new THREE.Quaternion(rotation.x, rotation.y, rotation.z, rotation.w);
+  const SLOPE_EPS = 0.015;
+  for (const side of [1, -1] as const) {
+    const v = side > 0 ? 0.85 : -0.85;
     for (let i = 0; i < WALL_SAMPLES; i++) {
       const u = ((i + 0.5) / WALL_SAMPLES) * 2 - 1;
       const along = u * halfLength;
-      const localHeight = FAIRWAY_TOP_Y + bumpHeight(u, side > 0 ? 0.85 : -0.85);
+      const h0 = bumpHeight(u, v);
+      const uPlus = Math.min(1, u + SLOPE_EPS);
+      const uMinus = Math.max(-1, u - SLOPE_EPS);
+      const slope = uPlus > uMinus ? (bumpHeight(uPlus, v) - bumpHeight(uMinus, v)) / ((uPlus - uMinus) * halfLength) : 0;
+      const pitch = Math.atan(slope);
+      const tiltQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), pitch);
+      const pieceQuat = yawQuat.clone().multiply(tiltQuat);
+
+      const localHeight = FAIRWAY_TOP_Y + h0;
       const wx = center[0] + forward[0] * along + perp[0] * halfWidth * side;
       const wz = center[1] + forward[1] * along + perp[1] * halfWidth * side;
       handles.push(
         addStaticBox(
           world, scene, wallMaterial,
-          [sampleHalfLen * 1.08, wallHeight / 2, 0.025],
+          [sampleHalfLen * 1.15, wallHeight / 2, 0.025],
           [wx, localHeight + wallHeight / 2, wz],
-          rotation, wallOpts,
+          { x: pieceQuat.x, y: pieceQuat.y, z: pieceQuat.z, w: pieceQuat.w }, wallOpts,
         ),
       );
     }

@@ -24,7 +24,7 @@
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { trackBody } from './physics';
-import { BALL_RADIUS, BALL_SPAWN_Y } from './course';
+import { BALL_RADIUS, BALL_SPAWN_Y } from './coursePath';
 
 export const BALL_FRICTION = 0.3;
 export const BALL_RESTITUTION = 0.7;

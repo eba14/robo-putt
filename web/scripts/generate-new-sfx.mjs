@@ -42,29 +42,34 @@ function mulberry32(seed) {
   };
 }
 
-// --- robot_glide.wav: a soft servo-whirr, matching input.ts's
-// MOVE_DURATION (0.7s) -- a low sawtooth-ish carrier with a slight
-// vibrato wobble (a real servo's speed isn't perfectly constant) plus a
-// little texture noise, eased in and out so it doesn't click at the
-// boundaries.
+// --- robot_glide.wav: a soft electric-servo glide, matching input.ts's
+// MOVE_DURATION (0.7s). Rewritten from a raw-sawtooth carrier (too buzzy
+// per direct user feedback -- "don't like that SFX") to two detuned sine
+// oscillators plus a quiet second harmonic -- a rounder, "hover/glide"
+// tone with almost none of a sawtooth's full harsh harmonic series, a
+// gentle pitch rise as it "gets going," and only a faint texture noise.
 {
   const duration = 0.68;
   const n = Math.floor(duration * SAMPLE_RATE);
-  const rand = mulberry32(7);
+  const rand = mulberry32(19);
   const samples = new Float32Array(n);
-  const baseFreq = 118;
-  let phase = 0;
+  const baseFreq = 165;
+  let phaseA = 0;
+  let phaseB = 0;
+  let phaseHarm = 0;
   for (let i = 0; i < n; i++) {
     const t = i / SAMPLE_RATE;
-    const vibrato = Math.sin(2 * Math.PI * 6.5 * t) * 6;
-    const freq = baseFreq + vibrato + t * 14; // a gentle rising pitch as it "gets going"
-    phase += (2 * Math.PI * freq) / SAMPLE_RATE;
-    const saw = (((phase / (2 * Math.PI)) % 1) * 2 - 1) * 0.55;
-    const noise = (rand() * 2 - 1) * 0.06;
-    const attack = Math.min(1, t / 0.06);
-    const release = Math.min(1, (duration - t) / 0.12);
+    const wobble = Math.sin(2 * Math.PI * 5.2 * t) * 3;
+    const freq = baseFreq + wobble + t * 14; // a gentle rising pitch as it "gets going"
+    phaseA += (2 * Math.PI * freq) / SAMPLE_RATE;
+    phaseB += (2 * Math.PI * (freq * 1.008)) / SAMPLE_RATE; // slightly detuned -- a soft chorus, not a single thin tone
+    phaseHarm += (2 * Math.PI * freq * 2) / SAMPLE_RATE;
+    const tone = (Math.sin(phaseA) + Math.sin(phaseB)) * 0.5 * 0.45 + Math.sin(phaseHarm) * 0.08;
+    const noise = (rand() * 2 - 1) * 0.015;
+    const attack = Math.min(1, t / 0.09);
+    const release = Math.min(1, (duration - t) / 0.16);
     const envelope = Math.min(attack, release);
-    samples[i] = (saw + noise) * envelope * 0.5;
+    samples[i] = (tone + noise) * envelope * 0.55;
   }
   writeWav('public/audio/robot_glide.wav', samples);
 }
