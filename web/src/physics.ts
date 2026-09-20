@@ -40,6 +40,44 @@ export function createWorld(): RAPIER.World {
   // explicitly used, so the two were quietly simulating different physics
   // even with identical friction/restitution/linearDamping values.
   world.timestep = TIMESTEP;
+  // A real, confirmed bug found by an automated physics audit (see
+  // tests/physics/trajectoryAudit.test.ts) and confirmed in isolation with
+  // a minimal repro (two touching, coplanar, equal-height static floor
+  // boxes -- no width change, no bend, nothing hand-wavy about it): at
+  // Rapier's own default speculative-contact prediction margin (~0.02,
+  // roughly the ball's own radius), a ball crossing the exact seam between
+  // two SEPARATE static colliders can briefly generate real contact
+  // manifolds against BOTH of them at once (each one's own margin reaching
+  // across the shared boundary into the other's footprint), and the
+  // solver double-resolves the same vertical separation -- a genuine
+  // "double contact" over-constraint, not a scripting bug, confirmed by a
+  // standalone script sweeping this exact value: a fast rolling ball
+  // spuriously launched itself ~2.8 m/s straight up crossing a seam that
+  // has zero gap, zero height difference, and matching restitution on
+  // both sides. This course's fairway is built from many separate boxes
+  // end-to-end (one per hole segment, plus the corner-infill patches), so
+  // this wasn't a one-off -- it explains nearly every remaining vertical-
+  // spike/lateral-kick anomaly the audit found, not just hole 8's "Beam"
+  // width transition. A single continuous box (no seam at all) never
+  // showed this in the same repro, confirming the mechanism.
+  //
+  // The fairway boxes are genuinely thin (FAIRWAY_HALF_HEIGHT=0.01, see
+  // course.ts), which matters: two earlier attempts at this exact value
+  // (0.005, then 0.001) each turned out too high once checked against the
+  // REAL hole geometry instead of an isolated 2-box repro -- confirmed
+  // directly against the real buildHole output (not assumed): hole 8's
+  // "Beam" still spiked at its second segment boundary at 0.001 (a ball
+  // arriving there with real accumulated spin from having already rolled
+  // 2.2m, unlike a fresh isolated repro ball, is apparently more sensitive
+  // to this margin) and only stopped at 0.0001. Re-verified at THIS value
+  // directly against the real production hole geometry (not just a
+  // simplified repro) before settling here. Resting-ball stability stays
+  // perfectly jitter-free at 0.0001 (only exactly 0 introduces a tiny bit
+  // of its own, separately confirmed). Verified NOT to reintroduce wall-
+  // tunneling at any tested speed up to 30 m/s at this value, since CCD
+  // (see ball.ts's setCcdEnabled) is the real tunneling defense here, not
+  // this margin.
+  world.integrationParameters.raw.normalizedPredictionDistance = 0.0001;
   eventQueue = new RAPIER.EventQueue(true);
   return world;
 }

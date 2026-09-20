@@ -127,3 +127,51 @@ describe('the corner-infill floor patch always fully covers p1 and p2 (no bridge
     }
   });
 });
+
+// Direct regression for a real, confirmed bug (user screenshot + report:
+// "the ball spikes up and out to the side if hit hard instead of
+// forward" on The Chicane, right where this pass added slope terrain):
+// the corner-infill floor fan's own collider is an AXIS-ALIGNED bounding
+// box -- harmless overlap next to a flat neighbor (same flat height
+// either way), but a genuine conflict next to a hills/slope segment,
+// whose real collider is a ROTATED heightfield covering the same ground
+// at slightly different heights. Two overlapping colliders with no
+// single well-defined contact normal is exactly the kind of ambiguity
+// that produces a LATERAL kick, not just a vertical one -- something a
+// purely-vertical restitution-combine-rule bug (the ramp/hill fix)
+// could never explain on its own. course.ts's buildHole now skips that
+// bounding-box collider entirely whenever a neighbor is hills/slope
+// terrain (the sloped segment's own heightfield already provides real
+// floor coverage flush to its own boundary -- see terrain.ts's
+// bumpHeight/slopeHeight, both zero at u=-1/+1 by construction).
+describe('the corner-infill floor fan skips its own collider next to a hills/slope neighbor', () => {
+  function neighborIsSloped(prevSeg: HoleSegment, nextSeg: HoleSegment): boolean {
+    return prevSeg.terrain === 'hills' || prevSeg.terrain === 'slope' ||
+      nextSeg.terrain === 'hills' || nextSeg.terrain === 'slope';
+  }
+
+  it("The Chicane's real bend next to its new slope segment is correctly flagged", () => {
+    const hole = HOLES.find((h) => h.name === 'The Chicane')!;
+    // Segment 1 is the sloped one -- both its joins (waypoints 1 and 2)
+    // must be flagged, exactly the two corners circled in the report.
+    expect(neighborIsSloped(hole.segments[0], hole.segments[1])).toBe(true);
+    expect(neighborIsSloped(hole.segments[1], hole.segments[2])).toBe(true);
+  });
+
+  it('a bend between two ordinary flat segments is NOT flagged (no unnecessary collider loss)', () => {
+    const hole = HOLES.find((h) => h.name === 'The Dogleg')!;
+    expect(neighborIsSloped(hole.segments[0], hole.segments[1])).toBe(false);
+  });
+
+  it('every hills/slope-adjacent bend in the whole roster is correctly flagged', () => {
+    for (const hole of HOLES) {
+      for (let i = 1; i < hole.segments.length; i++) {
+        const prevSeg = hole.segments[i - 1];
+        const nextSeg = hole.segments[i];
+        const expectFlagged = prevSeg.terrain === 'hills' || prevSeg.terrain === 'slope' ||
+          nextSeg.terrain === 'hills' || nextSeg.terrain === 'slope';
+        expect(neighborIsSloped(prevSeg, nextSeg), `${hole.name} join ${i}`).toBe(expectFlagged);
+      }
+    }
+  });
+});

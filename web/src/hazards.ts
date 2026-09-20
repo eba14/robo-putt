@@ -481,7 +481,17 @@ export function spawnObstacle(
 export const CLIFF_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.CLIFF_EARTH, roughness: 0.95, side: THREE.DoubleSide });
 const MOUND_WIDTH = 0.22; // meters -- how far outward the slope runs before meeting the water
 const MOUND_BASE_Y = 0.0015; // matches the water's own established visible height (see makeWaterMaterial's own comment)
-const MOUND_INNER_MARGIN = 0.03; // roughly the wall's own thickness -- the slope starts just past the wall, not through it
+// A real, confirmed bug fixed here: this used to be 0.03 (barely wider
+// than the wall's own thickness), so the water-barrier curb that fills
+// this exact gap (below) came out only ~0.0175m wide -- technically
+// present but nowhere near wide/dark enough to read as a real barrier at
+// normal viewing distance, confirmed directly from user feedback ("WHY
+// IS THE WATER NOT SURROUNDED BY A DARK BROWN BARRIER... I DONT WANT
+// GREEN SPOTS ON BLUE WATER"). Widened to a real, unmistakable curb --
+// every other user of this constant (the mound slope's own start, the
+// water-exclusion rectangle, the shore-rock offset) only gets PUSHED
+// further out by a wider margin, never broken by it.
+const MOUND_INNER_MARGIN = 0.09;
 // Matches course.ts's WALL_THICKNESS/2 (0.025/2) exactly -- re-stated here
 // since hazards.ts can't import it directly (course.ts already imports
 // FROM hazards.ts, so the reverse would cycle). Used to start the water

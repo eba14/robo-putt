@@ -40,10 +40,6 @@ const FAIRWAY_MATERIAL = new THREE.MeshStandardMaterial({ map: makeFairwayTextur
 // verified per bend angle (same pragmatic call this file's ramp/terrain
 // grids already make for hand-built geometry).
 const CORNER_PATCH_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x529840, roughness: 0.9, side: THREE.DoubleSide });
-// A single shared invisible material for collider-only boxes (the corner
-// fan's bounding-box collider, WATER_BARRIER's collider isn't invisible --
-// see spawnWaterBarrier) -- one instance, not a fresh one per call.
-const INVISIBLE_MATERIAL = new THREE.MeshBasicMaterial({ visible: false });
 const WALL_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WOOD_RAIL, roughness: 0.8 });
 const CUP_SURROUND_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.CUP_SURROUND_GREEN, roughness: 0.85 });
 const CUP_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.CUP_WHITE, roughness: 0.5 });
@@ -139,11 +135,28 @@ export function buildHole(
       // Top surface at FAIRWAY_TOP_Y (0.003), not flush with the rough
       // ground plane's y=0 -- see geometry.ts's FAIRWAY_TOP_Y for why
       // (z-fighting against the always-present rough ground).
+      //
+      // A real, confirmed bug fixed here, found by an automated physics
+      // audit (rolling a real ball through every hole and flagging any
+      // unexplained velocity spike -- see tests/physics/trajectoryAudit.
+      // test.ts), not a guess: this restitution (0.1) never actually
+      // applied on its own, the exact same missing-combine-rule bug
+      // already fixed on the ramp and the hills/slope heightfield --
+      // Rapier's default Average combine rule pulled it up to
+      // (0.7+0.1)/2=0.4 against the ball. On plain flat ground that's
+      // rarely visible (nothing to bounce off), but the audit caught a
+      // real spike at hole 8's pad-to-beam width transition, where two
+      // adjacent fairway boxes of different widths meet -- the same class
+      // of "two nearly-coincident static colliders, ambiguous contact"
+      // issue as the corner-fan bug, just subtler. Min forces this
+      // collider's own low restitution to win outright, same fix, same
+      // reasoning, now applied everywhere a ball actually rolls, not just
+      // the two spots a screenshot happened to catch it.
       handles.push(
         addStaticBox(
           world, scene, FAIRWAY_MATERIAL, [segHalfLength, FAIRWAY_HALF_HEIGHT, seg.laneHalfWidth],
           [fairwayCenter[0], FAIRWAY_TOP_Y - FAIRWAY_HALF_HEIGHT, fairwayCenter[1]], segQuat,
-          { friction: 0.3, restitution: 0.1 },
+          { friction: 0.3, restitution: 0.1, restitutionCombineRule: RAPIER.CoefficientCombineRule.Min },
         ),
       );
     }
@@ -200,25 +213,60 @@ export function buildHole(
   // side's real wedge and can never extend past the actual wall line,
   // at any bend angle, because it's built from the same points the walls
   // themselves are anchored to.
-  const addCornerFloorFan = (points: [number, number][]) => {
+  const addCornerFloorFan = (points: [number, number][], skipCollider: boolean) => {
     if (points.length < 3) return;
-    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    for (const p of points) {
-      minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
-      minZ = Math.min(minZ, p[1]); maxZ = Math.max(maxZ, p[1]);
+    // Two real, confirmed bugs fixed here, both traced to the SAME root
+    // cause: the collider used to be an AXIS-ALIGNED BOUNDING BOX built
+    // via addStaticBox, sized to the fan's own extent PLUS a margin --
+    // meaningfully larger than the actual wedge-shaped gap it exists to
+    // cover, and overlapping the neighboring segments' own already-solid
+    // fairway boxes near the waypoint (both flat, same height -- two
+    // coincident static colliders occupying the same space is a known
+    // real source of unstable contact resolution, not just a wasted
+    // collider). Confirmed directly from a user screenshot + report: a
+    // visible square-shaped shadow sitting ON the fairway at hole 7's
+    // corner (nowhere near a wall), and the ball spiking when it touches
+    // that exact square. Two separate mistakes stacked there:
+    // 1. addStaticBox always builds a real THREE.Mesh and unconditionally
+    //    sets castShadow=true on it, regardless of the material passed in
+    //    -- INVISIBLE_MATERIAL (`visible: false`) hides the mesh's own
+    //    surface from the color/beauty pass, but does NOT exempt it from
+    //    the shadow-map pass, so this "invisible" box was still casting a
+    //    very much visible shadow. Fixed by not creating any THREE.Mesh
+    //    for this collider at all (a plain Rapier body+collider, no
+    //    addStaticBox call) -- the fan's own separate visual triangle
+    //    mesh below already provides everything that needs to be seen.
+    // 2. The bounding box was genuinely larger than the wedge and
+    //    overlapped existing flat coverage unnecessarily. Fixed by using
+    //    a convex hull built from the EXACT fan points (extruded through
+    //    a thin Y slab) instead of their bounding box -- the tightest
+    //    collider that actually matches the visible shape, touching
+    //    existing coverage only at the shared vertices instead of
+    //    padding out across it.
+    if (skipCollider) {
+      // no-op -- the visible triangle fan below still gets built. Also
+      // skipped whenever a neighbor is hills/slope terrain -- that
+      // segment's own heightfield collider (a ROTATED shape, see
+      // terrain.ts's buildHillySegment) already provides real floor
+      // coverage flush to its own boundary (bumpHeight/slopeHeight both
+      // taper to exactly 0 there), so an additional collider here would
+      // only reintroduce the exact two-colliders-one-contact ambiguity
+      // this fix exists to remove -- confirmed on The Chicane's new
+      // slope segment ("the ball spikes up and out to the side").
+    } else {
+      const hullVerts: number[] = [];
+      for (const p of points) {
+        hullVerts.push(p[0], FAIRWAY_TOP_Y - 0.01, p[1]);
+        hullVerts.push(p[0], FAIRWAY_TOP_Y, p[1]);
+      }
+      const cornerBody = world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
+      const cornerCollider = RAPIER.ColliderDesc.convexHull(new Float32Array(hullVerts));
+      if (cornerCollider) {
+        cornerCollider.setFriction(0.3).setRestitution(0.1).setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min);
+        world.createCollider(cornerCollider, cornerBody);
+        handles.push({ body: cornerBody, mesh: new THREE.Object3D() }); // no visual mesh -- see comment above
+      }
     }
-    // The collider is a small bounding box under the fan -- fine to be
-    // invisible/slightly larger underground (nothing to trim there);
-    // only a VISIBLE overhang past the walls was ever the actual bug.
-    const cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2;
-    const hx = (maxX - minX) / 2 + 0.01, hz = (maxZ - minZ) / 2 + 0.01;
-    handles.push(
-      addStaticBox(
-        world, scene, INVISIBLE_MATERIAL, [hx, 0.01, hz],
-        [cx, FAIRWAY_TOP_Y - 0.01, cz], { x: 0, y: 0, z: 0, w: 1 },
-        { friction: 0.3, restitution: 0.1 },
-      ),
-    );
 
     // The VISIBLE floor is a real triangle fan from points[0] (the
     // waypoint), not the bounding box -- DoubleSide since winding isn't
@@ -242,6 +290,12 @@ export function buildHole(
     const wp = waypoints[i];
     const prevSeg = hole.segments[i - 1];
     const nextSeg = hole.segments[i];
+    // See addCornerFloorFan's own comment -- a hills/slope neighbor's
+    // real collider is a rotated heightfield already flush to this exact
+    // boundary, so this join's own bounding-box collider isn't just
+    // unneeded there, it's a real conflict risk.
+    const neighborIsSloped = prevSeg.terrain === 'hills' || prevSeg.terrain === 'slope' ||
+      nextSeg.terrain === 'hills' || nextSeg.terrain === 'slope';
 
     // A collinear join (Rolling Hills' and The Finale's flat-to-hills
     // transitions, both segments at the exact same angleDeg) needs no
@@ -261,7 +315,7 @@ export function buildHole(
         const p1: [number, number] = [wp[0] + prevPerp[0] * prevSeg.laneHalfWidth * side, wp[1] + prevPerp[1] * prevSeg.laneHalfWidth * side];
         const p2: [number, number] = [wp[0] + nextPerp[0] * nextSeg.laneHalfWidth * side, wp[1] + nextPerp[1] * nextSeg.laneHalfWidth * side];
         const gapLen = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
-        if (gapLen < 0.005) { addCornerFloorFan([wp, p1, p2]); continue; } // straight continuation -- nothing to bridge, still needs its own tiny floor fan
+        if (gapLen < 0.005) { addCornerFloorFan([wp, p1, p2], neighborIsSloped); continue; } // straight continuation -- nothing to bridge, still needs its own tiny floor fan
 
         // A real mitered corner (each wall segment continuing in ITS OWN
         // segment's own direction up to where the two would actually
@@ -315,7 +369,30 @@ export function buildHole(
             isInnerEdge = true;
           }
         }
-        addCornerFloorFan(miter ? [wp, p1, miter, p2] : [wp, p1, p2]);
+        // A real, confirmed second bug found by the automated trajectory
+        // audit, distinct from the one neighborIsSloped originally fixed:
+        // that fix is only safe when the join has NO real wedge (the
+        // gapLen<0.005 case just above, where p1 and p2 are already
+        // touching and the heightfield's own u=+1/u=-1 boundary -- a
+        // straight line PERPENDICULAR to the shared forward direction --
+        // really does sit flush against it). A genuine bend's wedge is a
+        // real 2D area reaching forward into the NEXT segment's own
+        // angled territory, which the heightfield (a finite grid that
+        // simply stops at its own straight edge) was never going to cover
+        // no matter how "flush" that one edge is -- confirmed directly by
+        // tracing The Finale's own hills-to-bend join (waypoint 2, hills
+        // segment into the -32deg turn): the ball's Y went slightly
+        // negative right at the outer wedge (embedding into a real,
+        // uncovered gap) before an unexplained lateral kick. Skipping the
+        // collider there was never actually safe, just untested for this
+        // specific combination (a sloped segment immediately before a
+        // BEND, not a straight continuation) -- The Chicane's original
+        // "ball spikes sideways" bug that motivated the skip in the first
+        // place is now understood to have really been the separate
+        // double-contact prediction-margin bug (see physics.ts's
+        // createWorld), fixed at its actual source, so this wedge no
+        // longer needs to go uncovered to avoid it.
+        addCornerFloorFan(miter ? [wp, p1, miter, p2] : [wp, p1, p2], false);
 
         if (!hasWallsBothSides) continue; // no walls on this hole's join -- floor fan above still built, nothing more to do
 
@@ -332,14 +409,57 @@ export function buildHole(
           );
         };
 
-        // No bridge on the inner edge at all -- the floor fan above
-        // already covers that pinch; a wall there was what cut across
-        // the fairway (see this loop's own history above this block).
         if (miter) {
           bridgeSegment(p1, miter);
           bridgeSegment(miter, p2);
         } else if (!isInnerEdge) {
           bridgeSegment(p1, p2); // near-parallel fallback -- p1/p2 already close together here
+        } else {
+          // A real, confirmed bug found by the automated trajectory audit
+          // (specifically a NEW check added to it: does a launched ball
+          // ever actually leave the course, not just move smoothly --
+          // the existing velocity-spike audit couldn't catch this at all,
+          // since rolling through an open gap and off the map produces no
+          // spike or kick to flag): "no bridge on the inner edge" is only
+          // safe when p1/p2 are genuinely close together (hole 7's real
+          // 88deg turn -- t1 deeply negative, p1/p2 a real 0.68m apart,
+          // but that whole chord sits well INSIDE the playable lane, so
+          // building it there would wall off rollable fairway, the
+          // original bug this whole no-inner-wall rule exists to avoid).
+          // The Finale's hills-to-bend join (a moderate 32deg turn
+          // *combined* with a real width change, 0.55->0.45) is a
+          // DIFFERENT shape entirely: t1 is negative (isInnerEdge), but
+          // p1/p2 are still a real 0.29m apart, and that chord sits right
+          // at the lane's own edge, not cutting into it -- confirmed by
+          // an OOB sweep (ball launched at a range of speeds/headings)
+          // showing it rolling straight through this exact "safe by the
+          // old rule" gap and off the course entirely. The sign of t1
+          // alone doesn't distinguish "chord cuts into the lane" (unsafe)
+          // from "chord merely closes an outer-ish gap" (safe, needed) --
+          // this measures it directly: the chord's own perpendicular
+          // distance from the waypoint itself. If that distance is still
+          // comfortably >= the narrower segment's own half-width (a real
+          // margin below it, not just barely over), a wall along the
+          // chord can't be intruding into the actual rollable lane
+          // (which never gets closer to the waypoint than that
+          // half-width in the first place) -- so it's safe, and, per this
+          // real OOB finding, necessary. Verified against both real
+          // cases: The Finale's join clears the margin (distance
+          // 0.449 vs a 0.40 floor) and gets a wall now; hole 7's real
+          // 88deg turn does NOT clear it (0.352 vs a 0.43 floor) and
+          // correctly still gets none, unchanged from before.
+          const chordDir = [p2[0] - p1[0], p2[1] - p1[1]];
+          const chordLen = Math.hypot(chordDir[0], chordDir[1]);
+          if (chordLen > 1e-6) {
+            const chordNormal = [-chordDir[1] / chordLen, chordDir[0] / chordLen];
+            const wpFromP1 = [wp[0] - p1[0], wp[1] - p1[1]];
+            const distFromWp = Math.abs(wpFromP1[0] * chordNormal[0] + wpFromP1[1] * chordNormal[1]);
+            const minHalfWidth = Math.min(prevSeg.laneHalfWidth, nextSeg.laneHalfWidth);
+            const SAFE_MARGIN = 0.05;
+            if (distFromWp >= minHalfWidth - SAFE_MARGIN) {
+              bridgeSegment(p1, p2);
+            }
+          }
         }
     }
   }

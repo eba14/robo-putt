@@ -46,7 +46,14 @@ export function yawQuaternion(yaw: number): { x: number; y: number; z: number; w
   return { x: 0, y: -Math.sin(yaw / 2), z: 0, w: Math.cos(yaw / 2) };
 }
 
-/** Creates a fixed box (collider + mesh) and returns its handle. */
+/** Creates a fixed box (collider + mesh) and returns its handle.
+ * `opts.restitutionCombineRule` is optional and defaults to Rapier's own
+ * default (Average) -- deliberately NOT forced to Min everywhere, since
+ * walls rely on Average pulling their restitution UP toward the ball's
+ * own bouncier 0.7 (an intentional, real bounce -- see course.ts's own
+ * WALL_RESTITUTION comment); only floor-type callers that want their own
+ * low restitution to actually win (see course.ts's fairway box, the same
+ * fix already proven on the ramp and hills/slope terrain) pass Min. */
 export function addStaticBox(
   world: RAPIER.World,
   scene: THREE.Scene,
@@ -54,7 +61,7 @@ export function addStaticBox(
   halfExtents: [number, number, number],
   position: [number, number, number],
   rotation: { x: number; y: number; z: number; w: number },
-  opts: { friction: number; restitution: number },
+  opts: { friction: number; restitution: number; restitutionCombineRule?: RAPIER.CoefficientCombineRule },
 ): CleanupHandle {
   const [hx, hy, hz] = halfExtents;
   const [x, y, z] = position;
@@ -64,6 +71,7 @@ export function addStaticBox(
   const colliderDesc = RAPIER.ColliderDesc.cuboid(hx, hy, hz)
     .setFriction(opts.friction)
     .setRestitution(opts.restitution);
+  if (opts.restitutionCombineRule !== undefined) colliderDesc.setRestitutionCombineRule(opts.restitutionCombineRule);
   world.createCollider(colliderDesc, body);
 
   const mesh = new THREE.Mesh(new THREE.BoxGeometry(hx * 2, hy * 2, hz * 2), material);
