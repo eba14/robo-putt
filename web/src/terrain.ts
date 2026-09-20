@@ -27,6 +27,12 @@ import { type CleanupHandle, FAIRWAY_TOP_Y, yawQuaternion, addStaticBox } from '
 // reintroduce the old jagged-wall problem -- the walls just tilt more.
 const BUMP_AMPLITUDE = 0.07; // meters
 
+// Sum of the three sine terms' own amplitudes below (0.5+0.3+0.35) -- a
+// guaranteed bound on the raw sum's range (|sum| <= this, by the triangle
+// inequality, regardless of phase), used to shift that sum so it can
+// never go negative -- see bumpHeight's own comment for why.
+const RAW_SUM_AMPLITUDE = 0.5 + 0.3 + 0.35;
+
 /** u, v roughly in [-1, 1] -- u along the segment's length, v across its
  * width. A few non-resonant, non-axis-aligned sine terms (same "avoid a
  * tiled/checkerboard look" reasoning as hazards.ts's water shader), tuned
@@ -46,16 +52,57 @@ const BUMP_AMPLITUDE = 0.07; // meters
  * an envelope window ((1-u^2)^2, 0 at u=+/-1 with zero derivative there
  * too -- a smooth taper, not a kink) that forces the terrain back to
  * exactly flat at both of its own ends, so it always meets its flat
- * neighbors seamlessly regardless of amplitude. */
+ * neighbors seamlessly regardless of amplitude.
+ *
+ * A second real, confirmed bug fixed here: the raw sine sum, being
+ * genuinely negative in places (that's the whole point of a sum of sine
+ * waves), produced real DOWNWARD dips as well as upward bumps -- a
+ * legitimate "rolling hill" shape on paper, but confirmed from a user
+ * screenshot that it reads as a dark crater/pit punched into the green,
+ * not a valley: the vertex-color height tint (see buildHillySegment)
+ * darkens a dip exactly the way it should for a true low point, but with
+ * only a flat top-down camera and no real per-facet shading (needed
+ * elsewhere to fix a DIFFERENT, angle-dependent dark-patch bug -- see
+ * buildHillySegment's own flat-normals comment), a dark patch with no
+ * surrounding slope cue is genuinely indistinguishable from a hole in the
+ * ground. Rather than fight that with more shading tricks, the terrain
+ * itself no longer dips below its own base height at all: the raw sum is
+ * shifted by its own guaranteed amplitude bound (RAW_SUM_AMPLITUDE) and
+ * halved, remapping its range from [-A, A] to [0, A] -- same maximum
+ * peak height as before (so no new risk of cresting WALL_HEIGHT), but
+ * now purely bumps, never dips. The vertex-color tint this feeds is then
+ * also always >= the flat fairway's own brightness, never darker --
+ * "rolling hills" reads as unambiguous raised terrain from any angle. */
 export function bumpHeight(u: number, v: number): number {
   const taper = (1 - u * u) ** 2;
-  return (
-    (Math.sin(u * 3.1 + 0.6) * 0.5 +
-      Math.sin(v * 4.2 - 0.4) * 0.3 +
-      Math.sin((u + v * 0.7) * 2.3) * 0.35) *
-    BUMP_AMPLITUDE *
-    taper
-  );
+  const rawSum =
+    Math.sin(u * 3.1 + 0.6) * 0.5 +
+    Math.sin(v * 4.2 - 0.4) * 0.3 +
+    Math.sin((u + v * 0.7) * 2.3) * 0.35;
+  const upwardOnly = (rawSum + RAW_SUM_AMPLITUDE) / 2; // remapped to [0, RAW_SUM_AMPLITUDE]
+  return upwardOnly * BUMP_AMPLITUDE * taper;
+}
+
+/** A real uphill-then-downhill -- one single smooth rise and fall along
+ * u, not bumpHeight's several smaller oscillating bumps, for a hole
+ * segment that should read as "you climb, then you descend," not
+ * "rolling terrain." `sin(pi * (u+1)/2)` is 0 at u=-1, peaks at 1 at
+ * u=0, back to 0 at u=+1, with zero derivative at BOTH ends -- the same
+ * flush-with-a-flat-neighbor requirement bumpHeight's own taper exists
+ * for (see its comment on the real seam-discontinuity bug that guards
+ * against): this terrain type stays fully compatible with every "the
+ * fairway top is flat at every segment's own start/end" assumption
+ * elsewhere in this codebase (BALL_SPAWN_Y, sink detection, tee/cup
+ * placement) without needing a permanent elevation change anywhere else
+ * -- the slope returns to the same base height by the time a neighbor
+ * segment begins, same as a hilly segment already does. Same peak
+ * amplitude as bumpHeight (BUMP_AMPLITUDE) so the shared vertex-color
+ * normalization in buildHillySegment stays valid unchanged. Independent
+ * of v (v is unused) -- a real uphill/downhill should feel the same
+ * across the whole lane's width, not vary side to side. */
+export function slopeHeight(u: number, _v: number): number {
+  const t = (u + 1) / 2; // remap u in [-1, 1] to [0, 1]
+  return Math.sin(Math.PI * t) * BUMP_AMPLITUDE;
 }
 
 const LENGTH_SEGS = 28; // subdivisions along the segment's length (local x)
@@ -79,6 +126,7 @@ export function buildHillySegment(
   halfWidth: number,
   wallHeight: number,
   wallOpts: { friction: number; restitution: number },
+  heightFn: (u: number, v: number) => number = bumpHeight,
 ): CleanupHandle[] {
   const handles: CleanupHandle[] = [];
   const rotation = yawQuaternion(angleRad);
@@ -102,11 +150,23 @@ export function buildHillySegment(
     const u = (lengthIdx / LENGTH_SEGS) * 2 - 1;
     for (let widthIdx = 0; widthIdx <= WIDTH_SEGS; widthIdx++) {
       const v = (widthIdx / WIDTH_SEGS) * 2 - 1;
-      heights[lengthIdx * (WIDTH_SEGS + 1) + widthIdx] = FAIRWAY_TOP_Y + bumpHeight(u, v);
+      heights[lengthIdx * (WIDTH_SEGS + 1) + widthIdx] = FAIRWAY_TOP_Y + heightFn(u, v);
     }
   }
   const bodyDesc = RAPIER.RigidBodyDesc.fixed().setTranslation(center[0], 0, center[1]).setRotation(rotation);
   const body = world.createRigidBody(bodyDesc);
+  // Restitution combine rule forced to Min -- same real bug, same fix, as
+  // hazards.ts's spawnRamp: Rapier's DEFAULT combine rule is Average, so
+  // a ball (BALL_RESTITUTION=0.7) touching this heightfield at its low
+  // (0.1) restitution actually resolved at (0.7+0.1)/2=0.4, not 0.1 --
+  // bouncy enough that a fast ball crossing the seam from a neighboring
+  // flat segment's own (separate rigid body) box collider onto this
+  // heightfield could read as an instant vertical spike instead of a
+  // smooth roll onto the slope, direct user feedback ("the ball
+  // instantly spikes up when approaching a hill... flat platform on flat
+  // platform issue"). Min forces this collider's own low restitution to
+  // win outright over the ball's default Average, the same collider-
+  // local override the ramp fix already established.
   const colliderDesc = RAPIER.ColliderDesc.heightfield(
     WIDTH_SEGS,
     LENGTH_SEGS,
@@ -114,7 +174,8 @@ export function buildHillySegment(
     { x: halfLength * 2, y: 1, z: halfWidth * 2 },
   )
     .setFriction(0.3)
-    .setRestitution(0.1);
+    .setRestitution(0.1)
+    .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min);
   world.createCollider(colliderDesc, body);
 
   // --- matching visual mesh --------------------------------------------
@@ -151,13 +212,17 @@ export function buildHillySegment(
     const v = (col / WIDTH_SEGS) * 2 - 1;
     for (let row = 0; row < vertsPerRow; row++) {
       const u = (row / LENGTH_SEGS) * 2 - 1;
-      const h = bumpHeight(u, v);
+      const h = heightFn(u, v);
       positions[vi++] = u * halfLength;
       positions[vi++] = FAIRWAY_TOP_Y + h;
       positions[vi++] = v * halfWidth;
 
-      const t = Math.max(-1, Math.min(1, h / BUMP_AMPLITUDE));
-      const brightness = 1 + t * 0.4; // peaks ~40% brighter, valleys ~40% darker
+      // h is never negative any more (see bumpHeight's own comment on why
+      // -- a real dark-crater fix, not cosmetic), so t/brightness only
+      // ever brighten toward a peak, never darken below the flat
+      // fairway's own base color -- there is no "valley" left to darken.
+      const t = Math.max(0, Math.min(1, h / BUMP_AMPLITUDE));
+      const brightness = 1 + t * 0.4; // peaks up to ~40% brighter than flat fairway
       colors[ci++] = brightness;
       colors[ci++] = brightness;
       colors[ci++] = brightness;
@@ -254,10 +319,10 @@ export function buildHillySegment(
     for (let i = 0; i < WALL_SAMPLES; i++) {
       const u = ((i + 0.5) / WALL_SAMPLES) * 2 - 1;
       const along = u * halfLength;
-      const h0 = bumpHeight(u, v);
+      const h0 = heightFn(u, v);
       const uPlus = Math.min(1, u + SLOPE_EPS);
       const uMinus = Math.max(-1, u - SLOPE_EPS);
-      const slope = uPlus > uMinus ? (bumpHeight(uPlus, v) - bumpHeight(uMinus, v)) / ((uPlus - uMinus) * halfLength) : 0;
+      const slope = uPlus > uMinus ? (heightFn(uPlus, v) - heightFn(uMinus, v)) / ((uPlus - uMinus) * halfLength) : 0;
       const pitch = Math.atan(slope);
       const tiltQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), pitch);
       const pieceQuat = yawQuat.clone().multiply(tiltQuat);

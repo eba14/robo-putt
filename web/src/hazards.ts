@@ -85,6 +85,7 @@ const WINDMILL_POST_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.W
 const WINDMILL_BLADE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WINDMILL_BLADE_RED, roughness: 0.6 });
 const SHORE_ROCK_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.SHORE_ROCK, roughness: 0.9 });
 const WALL_OBSTACLE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WOOD_RAIL, roughness: 0.8 });
+const WATER_BARRIER_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WATER_BARRIER_BROWN, roughness: 0.85 });
 
 /**
  * Real animated water, not a flat static plane -- a hand-rolled
@@ -312,7 +313,32 @@ function spawnRamp(
   // box had it) -- a ramp you're meant to be able to cross under power
   // shouldn't ALSO out-grip flat ground; the incline alone is the
   // intended resistance, tunable by how hard the player putts.
-  colliderDesc.setFriction(0.2).setRestitution(0.15);
+  //
+  // A real, confirmed bug fixed here (traced to Rapier's own combine-rule
+  // semantics, not guessed): this restitution (0.15, deliberately low --
+  // a ramp isn't a bouncy hazard) never actually applied on its own.
+  // Rapier's DEFAULT restitution combine rule is Average, so a ball
+  // (BALL_RESTITUTION=0.7, see ball.ts) hitting this ramp resolved at
+  // (0.7+0.15)/2 = 0.425 -- nearly 3x bouncier than intended. At the
+  // wedge's low-end edge (a genuine knife-edge where the flat entry face
+  // meets the sloped face), Rapier's contact-normal resolution can be
+  // edge-biased rather than cleanly face-normal for a fast ball, and that
+  // inflated 0.425 restitution turned any such imprecision into a visible
+  // vertical "launch" at the entry instead of a smooth climb -- direct
+  // user feedback ("it all of the sudden just JUMPS in the air"). Setting
+  // the combine rule to Min forces THIS collider's own low restitution to
+  // win outright over the ball's default Average (Rapier resolves a
+  // per-contact rule conflict using the higher-priority rule of the two
+  // colliders involved, and Min outranks Average) -- a collider-local
+  // override, so the ball's restitution against walls/fairway (already
+  // tuned elsewhere, e.g. the walls' own intentionally bouncy combine)
+  // is completely unaffected. Once entry is smooth, the ball still goes
+  // airborne at the ramp's TOP under ordinary projectile physics, scaled
+  // by whatever speed it still has there -- exactly the "rolls over,
+  // airborne after the top, proportional to how hard it was hit" feel
+  // asked for, with no separate launch logic needed once this artifact
+  // is gone.
+  colliderDesc.setFriction(0.2).setRestitution(0.15).setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min);
   world.createCollider(colliderDesc, body);
 
   // Three has no wedge primitive -- hand-built BufferGeometry sharing the
@@ -456,6 +482,11 @@ export const CLIFF_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.CL
 const MOUND_WIDTH = 0.22; // meters -- how far outward the slope runs before meeting the water
 const MOUND_BASE_Y = 0.0015; // matches the water's own established visible height (see makeWaterMaterial's own comment)
 const MOUND_INNER_MARGIN = 0.03; // roughly the wall's own thickness -- the slope starts just past the wall, not through it
+// Matches course.ts's WALL_THICKNESS/2 (0.025/2) exactly -- re-stated here
+// since hazards.ts can't import it directly (course.ts already imports
+// FROM hazards.ts, so the reverse would cycle). Used to start the water
+// barrier curb (below) at the wall's own OUTER face, not its centerline.
+const WALL_HALF_THICKNESS = 0.0125;
 const MOUND_RADIAL_STEPS = 4;
 
 function smoothstep(t: number): number {
@@ -586,6 +617,50 @@ export function spawnIslandMound(
       const botA: [number, number] = [a[0] + perp[0] * outerOffset * side, a[1] + perp[1] * outerOffset * side];
       const botB: [number, number] = [b[0] + perp[0] * outerOffset * side, b[1] + perp[1] * outerOffset * side];
       buildSlopeGrid(scene, handles, topA, topB, topY, botA, botB, botY, lengthSteps);
+
+      // A real, solid, opaque curb closing the gap between the lane's own
+      // wall and the mound's near edge (innerOffset, MOUND_INNER_MARGIN
+      // further out) -- direct user request that grass never sit
+      // directly adjacent to water: this MOUND_INNER_MARGIN-wide strip
+      // previously showed the always-present rough ground plane between
+      // the wall and the mound. Mesh-only (no collider), same "purely
+      // decorative, outside the fairway's own collider footprint"
+      // pattern as the mound slope it butts up against -- the ball can't
+      // reach past the real wall anyway. Its top matches the mound's own
+      // near-edge height (topY) so the two read as one continuous
+      // surface, not a floating disconnected slab.
+      //
+      // A real, confirmed bug fixed here: this used to start exactly AT
+      // laneHalfWidth, the wall's own CENTERLINE -- but the wall itself
+      // is a real box with its own half-thickness (WALL_THICKNESS/2,
+      // course.ts) straddling that centerline, so the barrier's near
+      // edge overlapped the wall's far face by that same half-thickness.
+      // Confirmed directly (user feedback: "overlapping brown edge
+      // issue"). Started instead at the wall's own OUTER face (laneHalf
+      // Width + WALL_HALF_THICKNESS), matching course.ts's own
+      // WALL_THICKNESS (0.025) -- hazards.ts can't import that constant
+      // directly (course.ts already imports FROM hazards.ts, so the
+      // reverse would cycle), so it's re-stated here as its own named
+      // constant instead of a bare magic number.
+      const mid: [number, number] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      const barrierInner = seg.laneHalfWidth + WALL_HALF_THICKNESS;
+      const barrierOffset = (barrierInner + innerOffset) / 2;
+      const barrierHalfWidth = (innerOffset - barrierInner) / 2;
+      const barrierMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(seg.length, topY, barrierHalfWidth * 2),
+        WATER_BARRIER_MATERIAL,
+      );
+      barrierMesh.position.set(
+        mid[0] + perp[0] * barrierOffset * side,
+        topY / 2,
+        mid[1] + perp[1] * barrierOffset * side,
+      );
+      const barrierQuat = yawQuaternion(rad);
+      barrierMesh.quaternion.set(barrierQuat.x, barrierQuat.y, barrierQuat.z, barrierQuat.w);
+      barrierMesh.receiveShadow = true;
+      barrierMesh.castShadow = true;
+      scene.add(barrierMesh);
+      handles.push({ mesh: barrierMesh });
     }
   }
 

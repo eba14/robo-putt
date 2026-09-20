@@ -71,12 +71,41 @@ export function distanceXY(ax: number, ay: number, bx: number, by: number): numb
   return Math.hypot(ax - bx, ay - by);
 }
 
+/** Shortest distance from (px, pz) to the line SEGMENT (ax,az)-(bx,bz) --
+ * not the distance to the infinite line, and not just the two endpoints:
+ * the closest point can be anywhere along the segment, found by clamping
+ * the projection parameter t to [0, 1]. */
+function distanceToSegment(px: number, pz: number, ax: number, az: number, bx: number, bz: number): number {
+  const dx = bx - ax;
+  const dz = bz - az;
+  const lenSq = dx * dx + dz * dz;
+  if (lenSq < 1e-12) return distanceXY(px, pz, ax, az); // a-b degenerate to a point
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / lenSq));
+  return distanceXY(px, pz, ax + dx * t, az + dz * t);
+}
+
 /** Direct port of ball.py's is_sunk -- same generous speedLimit=1.5
  * reasoning (a moderate-speed crossing sinks immediately, a ball still
  * screaming through at full launch speed skips over it). ballXZ is the
  * ball's (x, z) position; holeXY is the hole's stored (x, y) layout
  * coordinate, which maps onto the same (x, z) ground plane -- see
- * course.ts's module docstring. */
+ * course.ts's module docstring.
+ *
+ * A real, confirmed bug fixed here: this used to check only the ball's
+ * position at the moment of the call -- but input.ts calls it once per
+ * RENDERED frame, while physics can advance up to 8 substeps
+ * (physics.ts's MAX_STEPS_PER_FRAME) within that single frame. A ball
+ * could geometrically cross straight through the cup's radius mid-frame
+ * and already be past it by the time this ran, and would never register
+ * as sunk regardless of speed -- more likely under real frame drops
+ * (confirmed happening this session under background load), exactly when
+ * an obviously-should-have-sunk slow putt is most likely to be missed.
+ * `prevBallX`/`prevBallZ` (the ball's position at the END of the
+ * previous frame, tracked by input.ts) let this check the whole segment
+ * the ball actually traveled this frame against the cup, not just its
+ * final resting point -- optional and defaulting to the old
+ * endpoint-only behavior so every existing call site/test still works
+ * unchanged. */
 export function isSunk(
   ballX: number,
   ballZ: number,
@@ -84,8 +113,15 @@ export function isSunk(
   holeRadius: number,
   speed: number,
   speedLimit = 1.5,
+  prevBallX?: number,
+  prevBallZ?: number,
 ): boolean {
-  return distanceXY(ballX, ballZ, holeXY[0], holeXY[1]) < holeRadius && speed < speedLimit;
+  if (speed >= speedLimit) return false;
+  const distance =
+    prevBallX !== undefined && prevBallZ !== undefined
+      ? distanceToSegment(holeXY[0], holeXY[1], prevBallX, prevBallZ, ballX, ballZ)
+      : distanceXY(ballX, ballZ, holeXY[0], holeXY[1]);
+  return distance < holeRadius;
 }
 
 // --- sand (M6) --------------------------------------------------------
@@ -231,6 +267,73 @@ export function sinkBall(ball: Ball, holeXY: [number, number], onDone: () => voi
       requestAnimationFrame(step);
     } else {
       onDone();
+    }
+  }
+  requestAnimationFrame(step);
+}
+
+// --- hole 9's finale sink effect ---------------------------------------
+// A small spinning vortex/funnel, layered ON TOP of the same sinkBall
+// animation above (not a replacement or a rewrite of it) -- direct user
+// feedback wanting a genuine "it gets pulled down" moment for the last
+// hole specifically ("the final hole can have a tornado downhill when
+// reached it'll sink into the hole"). Self-contained: its own scene
+// objects, its own rAF loop (same established pattern sinkBall already
+// uses in this exact file), disposed when done -- calling this alongside
+// sinkBall doesn't change sinkBall's own ball-position animation at all.
+const VORTEX_RING_COUNT = 4;
+const VORTEX_TOP_RADIUS = 0.09;
+const VORTEX_MATERIAL_COLOR = 0x1c2b3a; // a dark, water-ish blue-slate, distinct from the fairway/cup
+
+export function spawnSinkVortex(scene: THREE.Scene, holeXY: [number, number], duration = SINK_DURATION): void {
+  const group = new THREE.Group();
+  group.position.set(holeXY[0], 0.01, holeXY[1]);
+  const rings: THREE.Mesh[] = [];
+  for (let i = 0; i < VORTEX_RING_COUNT; i++) {
+    const t = i / (VORTEX_RING_COUNT - 1); // 0 (top, wide) -> 1 (bottom, narrow)
+    const radius = VORTEX_TOP_RADIUS * (1 - t * 0.75);
+    const material = new THREE.MeshBasicMaterial({
+      color: VORTEX_MATERIAL_COLOR,
+      transparent: true,
+      opacity: 0.55 * (1 - t * 0.4),
+      side: THREE.DoubleSide,
+    });
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(radius, radius * 0.08, 8, 20), material);
+    ring.rotation.x = Math.PI / 2; // lie flat, funnel stacks along Y
+    ring.position.y = -t * 0.1; // funnel narrows downward, into the cup
+    // Alternating spin direction per ring -- reads as a genuine twisting
+    // vortex rather than a single rigid shape rotating as one piece.
+    ring.userData.spinSpeed = (i % 2 === 0 ? 14 : -14) * (1 + t * 0.5);
+    group.add(ring);
+    rings.push(ring);
+  }
+  scene.add(group);
+
+  let elapsed = 0;
+  let lastTime = performance.now();
+  function step() {
+    const now = performance.now();
+    const dt = (now - lastTime) / 1000;
+    elapsed += dt;
+    lastTime = now;
+    const t = Math.min(elapsed / duration, 1);
+    for (const ring of rings) {
+      ring.rotation.z += (ring.userData.spinSpeed as number) * dt;
+    }
+    // Sinks and shrinks over the same window sinkBall's own ball
+    // animation runs, so the two read as one coordinated moment, not two
+    // unrelated effects that happen to overlap.
+    group.position.y = 0.01 - t * 0.13;
+    const scale = 1 - t * 0.6;
+    group.scale.set(scale, scale, scale);
+    if (t < 1) {
+      requestAnimationFrame(step);
+    } else {
+      scene.remove(group);
+      for (const ring of rings) {
+        ring.geometry.dispose();
+        (ring.material as THREE.Material).dispose();
+      }
     }
   }
   requestAnimationFrame(step);

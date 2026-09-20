@@ -16,10 +16,38 @@ describe('HOLES roster', () => {
     expect(new Set(names).size).toBe(names.length);
   });
 
-  it('never puts hills terrain on the tee or cup segment (buildHole enforces this at runtime -- verify the data itself never triggers it)', () => {
+  // Direct regression for a real conflict this pass fixed (The Chicane's
+  // ramp used to sit on the same segment as its new slope terrain): a
+  // ramp's own placement math (hazards.ts's spawnRamp) assumes a flat
+  // FAIRWAY_TOP_Y base -- sitting it on top of a sloped/hilly heightfield
+  // segment is an untested, unwanted combination, not something a future
+  // hole edit should silently reintroduce.
+  it('no ramp obstacle sits on a hills/slope terrain segment', () => {
     for (const hole of HOLES) {
-      expect(hole.segments[0].terrain).not.toBe('hills');
-      expect(hole.segments[hole.segments.length - 1].terrain).not.toBe('hills');
+      for (const ob of hole.obstacles ?? []) {
+        if (ob.shape !== 'ramp') continue;
+        // Walk the same cumulative-length logic resolvePathFraction
+        // itself uses to find which real segment this fraction lands on.
+        let covered = 0;
+        const totalLength = hole.segments.reduce((s, seg) => s + seg.length, 0);
+        const targetDist = ob.at * totalLength;
+        for (const seg of hole.segments) {
+          const segEnd = covered + seg.length;
+          if (targetDist <= segEnd || seg === hole.segments[hole.segments.length - 1]) {
+            expect(seg.terrain, `${hole.name}'s ramp at ${ob.at}`).not.toBe('hills');
+            expect(seg.terrain, `${hole.name}'s ramp at ${ob.at}`).not.toBe('slope');
+            break;
+          }
+          covered = segEnd;
+        }
+      }
+    }
+  });
+
+  it('never puts hills/slope terrain on the tee or cup segment (buildHole enforces this at runtime -- verify the data itself never triggers it)', () => {
+    for (const hole of HOLES) {
+      expect(['hills', 'slope']).not.toContain(hole.segments[0].terrain);
+      expect(['hills', 'slope']).not.toContain(hole.segments[hole.segments.length - 1].terrain);
     }
   });
 

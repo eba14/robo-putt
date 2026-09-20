@@ -31,7 +31,13 @@ export interface HoleSegment {
   angleDeg: number; // absolute heading (not relative to the previous segment)
   laneHalfWidth: number;
   walls?: boolean; // default true; false = open sides (hole 8's beam, flanked by water instead)
-  terrain?: 'flat' | 'hills'; // default 'flat' -- see terrain.ts; only valid on an interior segment
+  terrain?: 'flat' | 'hills' | 'slope'; // default 'flat' -- see terrain.ts; only valid on an interior segment.
+  // 'hills' = several small oscillating bumps (terrain.ts's bumpHeight).
+  // 'slope' = one real uphill-then-downhill rise and fall (terrain.ts's
+  // slopeHeight) -- both taper flush with a flat neighbor at either end,
+  // so neither needs a permanent elevation change anywhere else in the
+  // codebase (BALL_SPAWN_Y, sink detection, tee/cup placement all stay
+  // "the fairway top is flat" as before).
 }
 
 export interface Hole {
@@ -197,16 +203,32 @@ export const HOLES: Hole[] = [
       { length: 1.6, angleDeg: 0, laneHalfWidth: 0.5 },
       { length: 1.7, angleDeg: 30, laneHalfWidth: 0.48 },
     ],
-    obstacles: [{ at: 0.62, lateralOffset: 0.22, length: 0.3 }],
+    // A second hazard (sand, on the straight lead-in) alongside the
+    // existing bank wall -- direct user feedback wanting more hazard
+    // variety across the roster, not just a single obstacle per hole.
+    // Placed well clear of the wall's own at:0.62/segment-1 position, on
+    // segment 0 instead, so the two don't crowd the same stretch.
+    obstacles: [
+      { shape: 'sand', at: 0.3, radius: 0.15 },
+      { at: 0.62, lateralOffset: 0.22, length: 0.3 },
+    ],
   },
   {
     name: 'The Chicane', difficulty: 'medium', par: 4, radius: 0.065,
     segments: [
       { length: 1.2, angleDeg: 20, laneHalfWidth: 0.42 },
-      { length: 1.2, angleDeg: -25, laneHalfWidth: 0.42 },
+      // A real uphill-then-downhill (terrain.ts's slopeHeight) on the
+      // zigzag's own middle (interior) segment -- direct user feedback
+      // wanting genuine uphills/downhills, not just Rolling Hills'/The
+      // Finale's smaller oscillating bumps. The only interior segment
+      // this hole has, hence the ramp obstacle below moving off it (a
+      // ramp's own placement math assumes a flat FAIRWAY_TOP_Y base --
+      // sitting it on top of a sloped heightfield segment is an untested,
+      // unwanted combination, not something this fix should introduce).
+      { length: 1.2, angleDeg: -25, laneHalfWidth: 0.42, terrain: 'slope' },
       { length: 1.2, angleDeg: 15, laneHalfWidth: 0.42 },
     ],
-    obstacles: [{ shape: 'ramp', at: 0.5 }],
+    obstacles: [{ shape: 'ramp', at: 0.85 }],
   },
   {
     name: 'Rolling Hills', difficulty: 'medium', par: 4, radius: 0.07,

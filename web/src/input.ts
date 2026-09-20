@@ -11,7 +11,7 @@ import type { URDFRobot } from 'urdf-loader';
 
 import { type Hole, type BuiltHole, HOLES, STAGE_TEE_XY, BALL_SPAWN_Y, buildHole, teardownHole } from './course';
 import {
-  type Ball, ballSpeed, isSunk, powerToDistance, powerToSpeed, powerColor, sinkBall, applySandEffect,
+  type Ball, ballSpeed, isSunk, powerToDistance, powerToSpeed, powerColor, sinkBall, spawnSinkVortex, applySandEffect,
 } from './ball';
 import { SwingController, positionStance, computeStanceTransform } from './swing';
 import { HudPanel } from './hud';
@@ -192,6 +192,13 @@ export class RoundController {
   private settlingElapsed = 0;
   private startTime = performance.now();
   private hasMoved = false;
+  // The ball's (x, z) at the end of the PREVIOUS settling frame -- lets
+  // isSunk check the whole segment the ball traveled this frame against
+  // the cup, not just where it ended up (see ball.ts's isSunk for the
+  // real frame-quantization bug this fixes). Reset to null at the start
+  // of every new stroke (enterSwinging) so a stale pre-swing position
+  // never gets checked as part of this stroke's very first frame.
+  private prevBallXZ: [number, number] | null = null;
   private wasInSand = false;
   private roundStrokes: number[] = []; // this round's final per-hole stroke counts, for the end-of-round summary
   private scoreData: ScoreData;
@@ -442,6 +449,7 @@ export class RoundController {
     this.hud.clearPower();
     this.strokes += 1;
     this.hasMoved = false;
+    this.prevBallXZ = null; // this stroke's flight hasn't started yet -- see the field's own comment
     this.audio.play('swingWhoosh');
 
     const direction: [number, number] = [Math.cos(this.confirmedAngle), Math.sin(this.confirmedAngle)];
@@ -469,7 +477,19 @@ export class RoundController {
     if (isInSandNow && !this.wasInSand) this.audio.play('sandShuffle');
     this.wasInSand = isInSandNow;
 
-    if (isSunk(pos.x, pos.z, this.built.holeXY, this.built.radius, speed)) {
+    // Checks the whole segment from last frame's position to this one
+    // against the cup (once prevBallXZ is populated), not just this
+    // frame's single endpoint -- see ball.ts's isSunk for the real
+    // frame-quantization bug this fixes. Updated for every frame
+    // regardless of outcome, right after being read, so the NEXT frame
+    // always has last frame's real position to check against.
+    const sunk = isSunk(
+      pos.x, pos.z, this.built.holeXY, this.built.radius, speed, 1.5,
+      this.prevBallXZ?.[0], this.prevBallXZ?.[1],
+    );
+    this.prevBallXZ = [pos.x, pos.z];
+
+    if (sunk) {
       this.phase = 'sunk'; // input ignored until advanceToNextHole below re-enters 'aim' --
                             // otherwise arrow keys would start moving the robot mid-celebration
       this.audio.play('sink');
@@ -485,6 +505,13 @@ export class RoundController {
       const term = scoringTerm(this.strokes, this.hole.par).toUpperCase();
       const bannerText = wasNewBest ? `${term}! New best!` : `${term}!`;
       const bannerColor = scoringColor(this.strokes, this.hole.par);
+
+      // The Finale's own "it gets pulled down" moment -- see ball.ts's
+      // spawnSinkVortex for why this is a separate, layered effect
+      // rather than a change to sinkBall's own (every-hole) animation.
+      if (this.hole.name === 'The Finale') {
+        spawnSinkVortex(this.scene, this.built.holeXY);
+      }
 
       sinkBall(this.ball, this.built.holeXY, () => {
         this.hud.showBanner(bannerText, bannerColor);

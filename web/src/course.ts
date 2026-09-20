@@ -15,7 +15,7 @@ import * as palette from './palette';
 import { makeFairwayTexture } from './textures';
 import { spawnObstacle, spawnIslandMound, spawnBeamWater, type SandZone } from './hazards';
 import { type CleanupHandle, yawQuaternion, addStaticBox, FAIRWAY_TOP_Y } from './geometry';
-import { buildHillySegment } from './terrain';
+import { buildHillySegment, slopeHeight } from './terrain';
 import { spawnScenery } from './scenery';
 import { untrackBody } from './physics';
 import {
@@ -36,10 +36,17 @@ const FAIRWAY_MATERIAL = new THREE.MeshStandardMaterial({ map: makeFairwayTextur
 // especially at a sharp turn (hole 7's ~88 degrees). A solid fill has no
 // orientation to clash with either segment, so there's nothing to
 // mismatch regardless of the bend angle.
-const CORNER_PATCH_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x529840, roughness: 0.9 });
+// DoubleSide -- the corner-infill triangle fan's winding isn't hand-
+// verified per bend angle (same pragmatic call this file's ramp/terrain
+// grids already make for hand-built geometry).
+const CORNER_PATCH_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x529840, roughness: 0.9, side: THREE.DoubleSide });
+// A single shared invisible material for collider-only boxes (the corner
+// fan's bounding-box collider, WATER_BARRIER's collider isn't invisible --
+// see spawnWaterBarrier) -- one instance, not a fresh one per call.
+const INVISIBLE_MATERIAL = new THREE.MeshBasicMaterial({ visible: false });
 const WALL_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WOOD_RAIL, roughness: 0.8 });
 const CUP_SURROUND_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.CUP_SURROUND_GREEN, roughness: 0.85 });
-const CUP_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.CUP_BLACK, roughness: 0.6 });
+const CUP_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.CUP_WHITE, roughness: 0.5 });
 const POLE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.FLAGPOLE_WHITE, roughness: 0.4, metalness: 0.3 });
 const FLAG_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.FLAG_RED, roughness: 0.6 });
 const TEE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.TEE_GREEN, roughness: 0.85 });
@@ -71,13 +78,15 @@ export function buildHole(
   const wallOpts = { friction: WALL_FRICTION, restitution: WALL_RESTITUTION };
   const FAIRWAY_HALF_HEIGHT = 0.01;
 
-  // Scope constraint (see terrain.ts): hills are only ever built on an
-  // interior segment. The tee (segment 0's start) and the cup (the last
-  // segment's end) always sit on a flat segment, so BALL_SPAWN_Y/sink
-  // detection/every other "the fairway top is flat" assumption elsewhere
-  // stays correct without special-casing hilly holes.
-  if (hole.segments[0]?.terrain === 'hills' || hole.segments[hole.segments.length - 1]?.terrain === 'hills') {
-    throw new Error(`${hole.name}: hills terrain is only valid on an interior segment, not the tee or cup segment`);
+  // Scope constraint (see terrain.ts): hills/slope terrain is only ever
+  // built on an interior segment. The tee (segment 0's start) and the cup
+  // (the last segment's end) always sit on a flat segment, so
+  // BALL_SPAWN_Y/sink detection/every other "the fairway top is flat"
+  // assumption elsewhere stays correct without special-casing them.
+  const firstTerrain = hole.segments[0]?.terrain;
+  const lastTerrain = hole.segments[hole.segments.length - 1]?.terrain;
+  if (firstTerrain === 'hills' || firstTerrain === 'slope' || lastTerrain === 'hills' || lastTerrain === 'slope') {
+    throw new Error(`${hole.name}: hills/slope terrain is only valid on an interior segment, not the tee or cup segment`);
   }
 
   const { waypoints } = walkSegments(hole.segments, teeXY);
@@ -118,11 +127,12 @@ export function buildHole(
     const centerAdjust = (padEnd - padStart) / 2;
     const fairwayCenter: [number, number] = [segMid[0] + forward[0] * centerAdjust, segMid[1] + forward[1] * centerAdjust];
 
-    if (seg.terrain === 'hills') {
+    if (seg.terrain === 'hills' || seg.terrain === 'slope') {
       handles.push(
         ...buildHillySegment(
           world, scene, FAIRWAY_MATERIAL, WALL_MATERIAL,
           fairwayCenter, rad, segHalfLength, seg.laneHalfWidth, WALL_HEIGHT, wallOpts,
+          seg.terrain === 'slope' ? slopeHeight : undefined,
         ),
       );
     } else {
@@ -173,54 +183,85 @@ export function buildHole(
 
   // --- corner infill at every interior waypoint --------------------------
   // Two consecutive segments meeting at an angle leave a wedge-shaped gap
-  // on the outer side of the bend (both in the floor and in the walls) --
-  // a mitered corner, not a hand-wave: a floor patch big enough to cover
-  // the wedge, plus a connecting wall box on each side closing the exact
-  // gap between where segment i's wall ends and segment i+1's wall
-  // begins, whatever the bend angle actually is.
-  const JOIN_HALF_EXTENT_PAD = 0.02;
+  // on both sides of the bend (both in the floor and in the walls) -- a
+  // mitered corner, not a hand-wave: a floor patch covering exactly that
+  // wedge, plus a connecting wall box where a real gap opens up, whatever
+  // the bend angle actually is.
+  //
+  // A real, confirmed bug fixed here: the floor patch used to be a single
+  // axis-aligned SQUARE (half-width = max(laneHalfWidth) + pad) centered
+  // on the waypoint. A square doesn't hug an angled lane's own straight
+  // edges -- at a bend, its own corners stick out past wherever the real
+  // (angled) walls actually are, confirmed directly from user feedback
+  // ("excess green platform visible OUTSIDE of the brown barriers").
+  // Fixed by replacing it with a small triangle FAN per side of the bend
+  // (waypoint -> p1 -> [miter ->] p2, the exact same points the wall-
+  // bridge logic below already computes) -- this exactly fills each
+  // side's real wedge and can never extend past the actual wall line,
+  // at any bend angle, because it's built from the same points the walls
+  // themselves are anchored to.
+  const addCornerFloorFan = (points: [number, number][]) => {
+    if (points.length < 3) return;
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const p of points) {
+      minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+      minZ = Math.min(minZ, p[1]); maxZ = Math.max(maxZ, p[1]);
+    }
+    // The collider is a small bounding box under the fan -- fine to be
+    // invisible/slightly larger underground (nothing to trim there);
+    // only a VISIBLE overhang past the walls was ever the actual bug.
+    const cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2;
+    const hx = (maxX - minX) / 2 + 0.01, hz = (maxZ - minZ) / 2 + 0.01;
+    handles.push(
+      addStaticBox(
+        world, scene, INVISIBLE_MATERIAL, [hx, 0.01, hz],
+        [cx, FAIRWAY_TOP_Y - 0.01, cz], { x: 0, y: 0, z: 0, w: 1 },
+        { friction: 0.3, restitution: 0.1 },
+      ),
+    );
+
+    // The VISIBLE floor is a real triangle fan from points[0] (the
+    // waypoint), not the bounding box -- DoubleSide since winding isn't
+    // hand-verified per bend angle (same pragmatic call this file's ramp/
+    // terrain grids already make for hand-built geometry).
+    const positions: number[] = [];
+    for (const p of points) positions.push(p[0], FAIRWAY_TOP_Y, p[1]);
+    const indices: number[] = [];
+    for (let k = 1; k < points.length - 1; k++) indices.push(0, k, k + 1);
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    const mesh = new THREE.Mesh(geometry, CORNER_PATCH_MATERIAL);
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+    handles.push({ mesh });
+  };
+
   for (let i = 1; i < waypoints.length - 1; i++) {
     const wp = waypoints[i];
     const prevSeg = hole.segments[i - 1];
     const nextSeg = hole.segments[i];
 
-    // A real, confirmed bug fixed here: this floor patch used to be built
-    // unconditionally at every interior waypoint, even where two
-    // consecutive segments are perfectly collinear (Rolling Hills' and
-    // The Finale's flat-to-hills transitions, both segments at the exact
-    // same angleDeg -- there's no bend there at all, just a terrain-type
-    // change). An axis-aligned square patch doesn't line up with an
-    // angled lane's own straight edges, so it poked a small chunk of
-    // bright fairway-textured square out past the actual walls --
-    // confirmed directly from a user screenshot ("extra green golf course
-    // grass on the outer section of the brown barriers"). A collinear
-    // join needs no patch at all: the two segments' own rectangles (or,
-    // for a hills segment, its now-zero-at-the-edge terrain -- see
-    // terrain.ts's bumpHeight taper) already meet flush with no gap.
+    // A collinear join (Rolling Hills' and The Finale's flat-to-hills
+    // transitions, both segments at the exact same angleDeg) needs no
+    // patch at all -- the two segments' own rectangles already meet
+    // flush with no gap, there's no bend here, just a terrain change.
     if (prevSeg.angleDeg === nextSeg.angleDeg) continue;
 
-    const cornerHalfWidth = Math.max(prevSeg.laneHalfWidth, nextSeg.laneHalfWidth) + JOIN_HALF_EXTENT_PAD;
-    const identity = { x: 0, y: 0, z: 0, w: 1 };
-    handles.push(
-      addStaticBox(
-        world, scene, CORNER_PATCH_MATERIAL, [cornerHalfWidth, 0.01, cornerHalfWidth],
-        [wp[0], FAIRWAY_TOP_Y - 0.01, wp[1]], identity,
-        { friction: 0.3, restitution: 0.1 },
-      ),
-    );
+    const prevRad = THREE.MathUtils.degToRad(prevSeg.angleDeg);
+    const nextRad = THREE.MathUtils.degToRad(nextSeg.angleDeg);
+    const prevForward: [number, number] = [Math.cos(prevRad), Math.sin(prevRad)];
+    const nextForward: [number, number] = [Math.cos(nextRad), Math.sin(nextRad)];
+    const prevPerp: [number, number] = [-Math.sin(prevRad), Math.cos(prevRad)];
+    const nextPerp: [number, number] = [-Math.sin(nextRad), Math.cos(nextRad)];
+    const hasWallsBothSides = prevSeg.walls !== false && nextSeg.walls !== false;
 
-    if (prevSeg.walls !== false && nextSeg.walls !== false) {
-      const prevRad = THREE.MathUtils.degToRad(prevSeg.angleDeg);
-      const nextRad = THREE.MathUtils.degToRad(nextSeg.angleDeg);
-      const prevForward: [number, number] = [Math.cos(prevRad), Math.sin(prevRad)];
-      const nextForward: [number, number] = [Math.cos(nextRad), Math.sin(nextRad)];
-      const prevPerp: [number, number] = [-Math.sin(prevRad), Math.cos(prevRad)];
-      const nextPerp: [number, number] = [-Math.sin(nextRad), Math.cos(nextRad)];
-      for (const side of [1, -1]) {
+    for (const side of [1, -1]) {
         const p1: [number, number] = [wp[0] + prevPerp[0] * prevSeg.laneHalfWidth * side, wp[1] + prevPerp[1] * prevSeg.laneHalfWidth * side];
         const p2: [number, number] = [wp[0] + nextPerp[0] * nextSeg.laneHalfWidth * side, wp[1] + nextPerp[1] * nextSeg.laneHalfWidth * side];
         const gapLen = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
-        if (gapLen < 0.005) continue; // straight continuation -- nothing to bridge
+        if (gapLen < 0.005) { addCornerFloorFan([wp, p1, p2]); continue; } // straight continuation -- nothing to bridge, still needs its own tiny floor fan
 
         // A real mitered corner (each wall segment continuing in ITS OWN
         // segment's own direction up to where the two would actually
@@ -228,17 +269,55 @@ export function buildHole(
         // screenshot that a single diagonal box across a sharp turn
         // (hole 7's ~88 degrees) read as a stray notch rather than a
         // clean corner. The miter point is the intersection of the two
-        // walls' own infinite lines (standard 2D line-line intersection);
-        // a near-parallel pair (the intersection shooting off far away)
-        // falls back to the old single diagonal bridge instead of
-        // producing a long stray spike.
+        // walls' own infinite lines (standard 2D line-line intersection).
+        //
+        // `side` visits BOTH edges of the bend every time through this
+        // loop -- the OUTER edge (a real gap opens up there; the miter
+        // point genuinely sits further along each wall's own forward
+        // direction, t1 > 0) and the INNER edge (the lane pinches; the
+        // two wall lines cross practically at the waypoint itself, or
+        // BEHIND it -- t1 < 0). Two real, confirmed bugs here, found by
+        // literally coloring each bridge piece a distinct debug color and
+        // screenshotting the result rather than guessing further:
+        //
+        // 1. The old code only sanity-checked the candidate's DISTANCE
+        //    from the waypoint, never the SIGN of t1, so a negative-t1
+        //    "miter" (a point BEHIND where segment i's own wall starts)
+        //    still passed the distance check and got built -- a wall
+        //    cutting backward instead of forward. Fixed by only trusting
+        //    a miter when t1 > 0.
+        // 2. Rejecting the bad miter isn't enough on its own -- the
+        //    fallback (a single direct bridge straight from p1 to p2)
+        //    is ALSO wrong for the inner side: hand-verified on hole 7's
+        //    real 0deg->88deg turn that p1/p2 are a real 0.68m apart
+        //    there, and a straight line between them cuts diagonally
+        //    across the middle of the playable fairway, not around its
+        //    edge -- exactly the crossing "X" artifact confirmed from a
+        //    user screenshot (and confirmed a second time by coloring
+        //    this exact piece cyan and watching it slice through the
+        //    green in a fresh screenshot).
+        //
+        // The floor fan below always covers p1/waypoint/p2 (and the
+        // miter point too, when there is one) directly -- built from
+        // these exact same points, so it can never extend past them,
+        // unlike the old fixed-size square. The inner side needs no
+        // bridge WALL at all (see below), but it still gets its own
+        // small floor fan here so the pinch itself has solid ground.
         const d = prevForward[0] * nextForward[1] - prevForward[1] * nextForward[0];
         let miter: [number, number] | null = null;
+        let isInnerEdge = false;
         if (Math.abs(d) > 1e-4) {
           const t1 = ((p2[0] - p1[0]) * nextForward[1] - (p2[1] - p1[1]) * nextForward[0]) / d;
-          const candidate: [number, number] = [p1[0] + prevForward[0] * t1, p1[1] + prevForward[1] * t1];
-          if (Math.hypot(candidate[0] - wp[0], candidate[1] - wp[1]) < 2) miter = candidate;
+          if (t1 > 1e-4) {
+            const candidate: [number, number] = [p1[0] + prevForward[0] * t1, p1[1] + prevForward[1] * t1];
+            if (Math.hypot(candidate[0] - wp[0], candidate[1] - wp[1]) < 2) miter = candidate;
+          } else {
+            isInnerEdge = true;
+          }
         }
+        addCornerFloorFan(miter ? [wp, p1, miter, p2] : [wp, p1, p2]);
+
+        if (!hasWallsBothSides) continue; // no walls on this hole's join -- floor fan above still built, nothing more to do
 
         const bridgeSegment = (a: [number, number], b: [number, number]) => {
           const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
@@ -253,13 +332,15 @@ export function buildHole(
           );
         };
 
+        // No bridge on the inner edge at all -- the floor fan above
+        // already covers that pinch; a wall there was what cut across
+        // the fairway (see this loop's own history above this block).
         if (miter) {
           bridgeSegment(p1, miter);
           bridgeSegment(miter, p2);
-        } else {
-          bridgeSegment(p1, p2);
+        } else if (!isInnerEdge) {
+          bridgeSegment(p1, p2); // near-parallel fallback -- p1/p2 already close together here
         }
-      }
     }
   }
 

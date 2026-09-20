@@ -7,7 +7,10 @@
 export const WOOD_RAIL = 0x806645; // perimeter/obstacle walls, corner posts
 export const TEE_GREEN = 0x2a572a; // tee box -- distinct, darker green from fairway/cup
 export const CUP_SURROUND_GREEN = 0x386b33;
-export const CUP_BLACK = 0x0d0d0d;
+// A clean off-white (not pure 0xffffff, which blows out under the
+// scene's tone mapping) -- direct user request for a white cup interior
+// instead of black.
+export const CUP_WHITE = 0xf2f0e8;
 export const FLAGPOLE_WHITE = 0xd9d6cc;
 export const FLAG_RED = 0xbf2e29;
 
@@ -20,3 +23,7 @@ export const WINDMILL_BLADE_RED = 0xcc4740;
 export const WATER_BLUE = 0x2f9bc9; // a bright tropical turquoise, not a dark navy
 export const SHORE_ROCK = 0x706654;
 export const CLIFF_EARTH = 0x8a6a44; // the sloped mound face a water hole's green sits on -- see hazards.ts's spawnIslandMound
+// A dark chocolate-brown curb ringing a water hole's own green, distinct
+// from the lighter WOOD_RAIL walls -- direct user request that grass
+// never sit directly adjacent to water; see hazards.ts's spawnIslandMound.
+export const WATER_BARRIER_BROWN = 0x3d2817;

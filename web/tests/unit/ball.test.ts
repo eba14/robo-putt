@@ -82,4 +82,34 @@ describe('isSunk', () => {
   it('does not sink a ball crossing too fast to drop in (skips over the cup)', () => {
     expect(isSunk(1.0, 1.0, [1.0, 1.0], 0.06, 3.0)).toBe(false);
   });
+
+  // Direct regression for a real, confirmed bug: input.ts only checked
+  // isSunk once per rendered frame, but physics can advance multiple
+  // substeps within that frame -- a ball could geometrically cross
+  // straight through the cup mid-frame and already be past it by the
+  // time the single per-frame check ran, never registering as sunk no
+  // matter how slow it was going. Passing the ball's previous-frame
+  // position lets isSunk check the whole segment traveled, not just
+  // where the ball ended up.
+  describe('with a previous-frame position (continuous, not frame-quantized)', () => {
+    it('sinks a ball whose path crossed the cup this frame, even though neither endpoint is within the radius', () => {
+      // Cup at (1,1), radius 0.06. Ball was at (0.9,1) last frame, now at
+      // (1.1,1) this frame -- neither endpoint is within 0.06 of the cup,
+      // but the straight path between them passes directly through it.
+      expect(isSunk(1.1, 1.0, [1.0, 1.0], 0.06, 0.5, 1.5, 0.9, 1.0)).toBe(true);
+    });
+
+    it('does not sink when the path passes well outside the cup radius', () => {
+      expect(isSunk(1.1, 1.0, [1.0, 1.0], 0.06, 0.5, 1.5, 0.9, 1.3)).toBe(false);
+    });
+
+    it('still respects the speed gate on a continuous-path check -- a fast crossing still skips over', () => {
+      expect(isSunk(1.1, 1.0, [1.0, 1.0], 0.06, 3.0, 1.5, 0.9, 1.0)).toBe(false);
+    });
+
+    it('falls back to the old endpoint-only behavior when no previous position is given (default args unchanged)', () => {
+      expect(isSunk(1.0, 1.0, [1.0, 1.0], 0.06, 0.5)).toBe(true);
+      expect(isSunk(1.5, 1.0, [1.0, 1.0], 0.06, 0.5)).toBe(false);
+    });
+  });
 });
