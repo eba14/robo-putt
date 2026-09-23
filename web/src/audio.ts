@@ -26,7 +26,7 @@ export const SOUND_URLS = {
   // comment). These didn't exist before; synthesized fresh with the same
   // procedural, not-downloaded approach via scripts/generate-new-sfx.mjs.
   robotGlide: '/audio/robot_glide.wav', // the between-strokes glide (input.ts's 'moving' phase) was silent before
-  splash: '/audio/splash.wav', // hole 8's water hazard ("The Beam")
+  splash: '/audio/splash.wav', // hole 8's water hazard ("Balancing Act", formerly "The Beam")
 } as const;
 
 export type SoundName = keyof typeof SOUND_URLS;

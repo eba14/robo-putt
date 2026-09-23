@@ -38,6 +38,19 @@ function isHeld(code: string): boolean {
   return held.has(code);
 }
 
+// Dev-only: `?hole=N` (1-based, matching the HUD's own "Hole N/9" display)
+// jumps straight to that hole on load instead of always starting at hole 1
+// -- purely additive (absent/invalid param falls back to the existing
+// default), used for verifying a specific hole's layout without playing
+// through every previous one first.
+function debugStartHoleIndex(): number {
+  const raw = new URLSearchParams(window.location.search).get('hole');
+  if (!raw) return 0;
+  const n = Number.parseInt(raw, 10) - 1;
+  if (!Number.isFinite(n) || n < 0 || n >= HOLES.length) return 0;
+  return n;
+}
+
 function wasTriggered(code: string): boolean {
   return triggered.has(code);
 }
@@ -236,7 +249,8 @@ export class RoundController {
     this.onHoleReady = onHoleReady;
     this.scoreData = loadScores();
 
-    this.hole = HOLES[0];
+    this.holeIndex = debugStartHoleIndex();
+    this.hole = HOLES[this.holeIndex];
     this.built = buildHole(world, scene, this.hole, STAGE_TEE_XY);
     this.ballXY = [...STAGE_TEE_XY];
     // Matches main.ts's own default-facing calculation (toward the hole)

@@ -93,6 +93,35 @@ export function createWorld(): RAPIER.World {
 let accumulator = 0;
 const MAX_STEPS_PER_FRAME = 8;
 
+// Simulated time elapsed since the world was created -- a single shared
+// clock every kinematic-position obstacle (currently just hazards.ts's
+// timed gate) reads to compute its own current pose, rather than each
+// one keeping its own separate timer that could drift out of sync with
+// another gate it's meant to alternate with (see spawnGate's own comment
+// on why two gates sharing this exact clock, just offset by `phase`, is
+// what makes "only one path open at a time" actually hold).
+let totalElapsed = 0;
+
+type KinematicUpdater = (elapsedSeconds: number) => void;
+const kinematicUpdaters: KinematicUpdater[] = [];
+
+/** Registers a callback invoked once per real `world.step()`, right
+ * before it, with the simulated time elapsed so far -- for a kinematic-
+ * POSITION body (unlike trackBody's kinematic-VELOCITY bodies, e.g. the
+ * windmill, which Rapier integrates automatically once a velocity is
+ * set), Rapier only picks up a new pose applied via
+ * `setNextKinematicTranslation` on the step that reads it, so the target
+ * pose has to be (re)computed fresh before every single step, not just
+ * once at spawn time. */
+export function registerKinematicUpdater(fn: KinematicUpdater) {
+  kinematicUpdaters.push(fn);
+}
+
+export function unregisterKinematicUpdater(fn: KinematicUpdater) {
+  const index = kinematicUpdaters.indexOf(fn);
+  if (index !== -1) kinematicUpdaters.splice(index, 1);
+}
+
 /** Returns the number of real `world.step()` calls this call actually
  * made -- not used by main.ts's own render loop (which only cares about
  * the side effect), but lets tests observe the accumulator's real
@@ -102,6 +131,8 @@ export function stepWorld(world: RAPIER.World, deltaSeconds: number): number {
   accumulator += deltaSeconds;
   let steps = 0;
   while (accumulator >= TIMESTEP && steps < MAX_STEPS_PER_FRAME) {
+    totalElapsed += TIMESTEP;
+    for (const update of kinematicUpdaters) update(totalElapsed);
     world.step(eventQueue ?? undefined);
     accumulator -= TIMESTEP;
     steps++;

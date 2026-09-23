@@ -15,9 +15,9 @@ import * as palette from './palette';
 import { makeFairwayTexture } from './textures';
 import { spawnObstacle, spawnIslandMound, spawnBeamWater, type SandZone } from './hazards';
 import { type CleanupHandle, yawQuaternion, addStaticBox, FAIRWAY_TOP_Y } from './geometry';
-import { buildHillySegment, slopeHeight } from './terrain';
+import { buildHillySegment, bumpHeight, slopeHeight } from './terrain';
 import { spawnScenery } from './scenery';
-import { untrackBody } from './physics';
+import { untrackBody, unregisterKinematicUpdater } from './physics';
 import {
   type Hole, type HoleSegment, type Obstacle, HOLES, STAGE_TEE_XY, BALL_RADIUS, BALL_SPAWN_Y,
   DEFAULT_LANE_HALF_WIDTH, walkSegments, holeWorldPosition, resolvePathFraction, cameraFraming,
@@ -48,6 +48,23 @@ const FLAG_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.FLAG_RED, 
 const TEE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.TEE_GREEN, roughness: 0.85 });
 
 export const WALL_HEIGHT = 0.1;
+// Hills/slope segments only -- a real, confirmed bug found via a launch
+// sweep (the same technique as tests/physics/trajectoryAudit.test.ts,
+// just checking "does the ball ever leave the course" instead of
+// "unexplained velocity spikes"): even at the terrain's ORIGINAL default
+// amplitude (0.07, before any of this pass's "bigger hills" changes), a
+// full-power (8 m/s) shot at the right angle could ride a crest and
+// launch high enough to clear the ordinary WALL_HEIGHT (0.1) entirely --
+// terrain.ts's buildHillySegment already tracks each wall piece's own
+// base to the LOCAL terrain height, but that's still only WALL_HEIGHT
+// tall above wherever the ball actually leaves the ground, not enough
+// once the launch itself gets big enough. Verified directly: 0.1 still
+// leaked at every amplitude tried (including the original 0.07); 0.2
+// still leaked once; 0.3 cleared a full speed/heading sweep with zero
+// leaks. Only affects hills/slope segments' own walls -- every flat
+// segment's wall (including this hole's own tee/cup segments) is
+// unaffected.
+export const HILLY_WALL_HEIGHT = 0.3;
 export const WALL_THICKNESS = 0.025;
 export const WALL_FRICTION = 0.4;
 // Matches hazards.py's spawn_wall default -- a real, non-trivial bounce
@@ -61,6 +78,90 @@ export interface BuiltHole {
   radius: number;
   handles: CleanupHandle[];
   hazardZones: SandZone[];
+}
+
+/** Builds ONE combined trimesh floor spanning every segment of a hole
+ * whose segments are all flat and share the exact same heading -- see
+ * this function's own call site in buildHole for the condition. Separate
+ * per-segment box floors are the right default everywhere else (a bend
+ * needs its own per-side wall/corner-infill treatment regardless), but a
+ * long STRAIGHT run of differently-WIDTH segments (Balancing Act's
+ * start -> narrow -> checkpoint -> narrow -> end) exposed a real,
+ * confirmed Rapier contact-generation artifact: a ball that's rolled far
+ * enough to have built up real spin can, on crossing from one box
+ * collider to a separate touching one at a real width change, get a
+ * spurious vertical pop -- confirmed via direct experiment NOT explained
+ * by (and not fixed by) the prediction-margin fix already applied
+ * globally (physics.ts's createWorld), CCD, or even putting both
+ * colliders on ONE shared rigid body instead of two -- all three tested
+ * directly, none of them changed it at all. Confirmed instead to be tied
+ * to how far the ball had already rolled before reaching the seam (a
+ * resonant, history-dependent effect: some travel distances triggered a
+ * ~1 m/s spike, neighboring ones didn't, with no monotonic pattern), not
+ * a simple geometry bug a threshold or an exclusion zone could safely
+ * paper over. A single trimesh spanning the whole stepped run removes
+ * the seam itself rather than trying to out-tune around it -- verified
+ * directly (a standalone repro at the real geometry) to bring the
+ * worst-case spike from ~0.98 m/s down to ~0.32 m/s, comfortably under
+ * this game's own "sane single-step vy jump" bound (0.6, see
+ * tests/physics/trajectoryAudit.test.ts). A flat (zero-thickness)
+ * top-surface mesh is enough -- a trimesh collider doesn't need volume,
+ * and the ball only ever approaches this floor from above. */
+function buildStraightMultiWidthFloor(
+  world: RAPIER.World,
+  scene: THREE.Scene,
+  material: THREE.Material,
+  segments: HoleSegment[],
+  waypoints: [number, number][],
+): CleanupHandle[] {
+  const rad = THREE.MathUtils.degToRad(segments[0].angleDeg);
+  const forward: [number, number] = [Math.cos(rad), Math.sin(rad)];
+  const perp: [number, number] = [-Math.sin(rad), Math.cos(rad)];
+
+  const vertices: number[] = [];
+  const indices: number[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const a = waypoints[i];
+    const b = waypoints[i + 1];
+    // Same tee/cup-only padding as the normal per-segment box floor.
+    const padStart = i === 0 ? 0.15 : 0;
+    const padEnd = i === segments.length - 1 ? 0.15 : 0;
+    const segStart: [number, number] = [a[0] - forward[0] * padStart, a[1] - forward[1] * padStart];
+    const segEnd: [number, number] = [b[0] + forward[0] * padEnd, b[1] + forward[1] * padEnd];
+    const hw = seg.laneHalfWidth;
+    const base = vertices.length / 3;
+    const corners: [number, number][] = [
+      [segStart[0] + perp[0] * hw, segStart[1] + perp[1] * hw],
+      [segEnd[0] + perp[0] * hw, segEnd[1] + perp[1] * hw],
+      [segEnd[0] - perp[0] * hw, segEnd[1] - perp[1] * hw],
+      [segStart[0] - perp[0] * hw, segStart[1] - perp[1] * hw],
+    ];
+    for (const [x, z] of corners) vertices.push(x, FAIRWAY_TOP_Y, z);
+    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+
+  const body = world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
+  const colliderDesc = RAPIER.ColliderDesc.trimesh(new Float32Array(vertices), new Uint32Array(indices))
+    .setFriction(0.3).setRestitution(0.1).setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min);
+  world.createCollider(colliderDesc, body);
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vertices), 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  // DoubleSide -- hand-built geometry, not worth hand-verifying winding
+  // against (same pragmatic call this file's corner-fan/the ramp/hill
+  // grids already make for the identical reason). A clone, not the
+  // shared module-level FAIRWAY_MATERIAL itself, so every OTHER hole's
+  // ordinary single-sided fairway boxes aren't silently flipped too.
+  const meshMaterial = (material as THREE.MeshStandardMaterial).clone();
+  meshMaterial.side = THREE.DoubleSide;
+  const mesh = new THREE.Mesh(geometry, meshMaterial);
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+
+  return [{ body, mesh }];
 }
 
 export function buildHole(
@@ -100,6 +201,27 @@ export function buildHole(
     );
   }
 
+  // A hole whose segments are ALL flat and share the exact same heading
+  // (Rolling Hills and Balancing Act both require this already -- see
+  // tests/unit/coursePath.test.ts's "deliberately straight" regression
+  // test) gets ONE combined trimesh floor instead of the usual one-box-
+  // per-segment floor -- see buildStraightMultiWidthFloor's own comment
+  // for the real, confirmed Rapier contact-generation bug this exists to
+  // route around (a spinning ball crossing from one box collider to a
+  // separate touching one, at a real width change, can get a spurious
+  // vertical pop that neither the prediction-margin fix nor CCD nor
+  // sharing one rigid body across the colliders touched at all). Hills/
+  // slope segments (Rolling Hills' own case) keep their existing
+  // heightfield collider unchanged either way -- this only replaces the
+  // FLAT segments' boxes, and only when literally every segment in the
+  // hole is flat (Balancing Act's real case, no heightfield segments at
+  // all) does it end up covering the whole floor.
+  const mergedFlatFloor = hole.segments.every((s) => !s.terrain || s.terrain === 'flat') &&
+    new Set(hole.segments.map((s) => s.angleDeg)).size === 1;
+  if (mergedFlatFloor) {
+    handles.push(...buildStraightMultiWidthFloor(world, scene, FAIRWAY_MATERIAL, hole.segments, waypoints));
+  }
+
   // --- each segment: fairway + (optional) walls -------------------------
   for (let i = 0; i < hole.segments.length; i++) {
     const seg = hole.segments[i];
@@ -124,11 +246,22 @@ export function buildHole(
     const fairwayCenter: [number, number] = [segMid[0] + forward[0] * centerAdjust, segMid[1] + forward[1] * centerAdjust];
 
     if (seg.terrain === 'hills' || seg.terrain === 'slope') {
+      // `seg.terrainAmplitude` lets one hole's terrain crest higher than
+      // the shared default (direct user request: "hole 4 should have
+      // bigger heights with the hills... the hills' peak are a bit
+      // small") without touching every other hole's already-tuned
+      // bumpHeight/slopeHeight -- a scaled closure over the base height
+      // function, plus the SAME scale passed through as peakAmplitude so
+      // buildHillySegment's own vertex-color tint stays calibrated to
+      // the real peak instead of the shared default.
+      const baseHeightFn = seg.terrain === 'slope' ? slopeHeight : bumpHeight;
+      const amplitude = seg.terrainAmplitude;
       handles.push(
         ...buildHillySegment(
           world, scene, FAIRWAY_MATERIAL, WALL_MATERIAL,
-          fairwayCenter, rad, segHalfLength, seg.laneHalfWidth, WALL_HEIGHT, wallOpts,
-          seg.terrain === 'slope' ? slopeHeight : undefined,
+          fairwayCenter, rad, segHalfLength, seg.laneHalfWidth, HILLY_WALL_HEIGHT, wallOpts,
+          amplitude !== undefined ? (u: number, v: number) => baseHeightFn(u, v, amplitude) : baseHeightFn,
+          amplitude,
         ),
       );
     } else {
@@ -152,13 +285,18 @@ export function buildHole(
       // collider's own low restitution to win outright, same fix, same
       // reasoning, now applied everywhere a ball actually rolls, not just
       // the two spots a screenshot happened to catch it.
-      handles.push(
-        addStaticBox(
-          world, scene, FAIRWAY_MATERIAL, [segHalfLength, FAIRWAY_HALF_HEIGHT, seg.laneHalfWidth],
-          [fairwayCenter[0], FAIRWAY_TOP_Y - FAIRWAY_HALF_HEIGHT, fairwayCenter[1]], segQuat,
-          { friction: 0.3, restitution: 0.1, restitutionCombineRule: RAPIER.CoefficientCombineRule.Min },
-        ),
-      );
+      // Skipped when mergedFlatFloor already built one combined trimesh
+      // covering every flat segment's floor -- see this loop's own
+      // preamble and buildStraightMultiWidthFloor for why.
+      if (!mergedFlatFloor) {
+        handles.push(
+          addStaticBox(
+            world, scene, FAIRWAY_MATERIAL, [segHalfLength, FAIRWAY_HALF_HEIGHT, seg.laneHalfWidth],
+            [fairwayCenter[0], FAIRWAY_TOP_Y - FAIRWAY_HALF_HEIGHT, fairwayCenter[1]], segQuat,
+            { friction: 0.3, restitution: 0.1, restitutionCombineRule: RAPIER.CoefficientCombineRule.Min },
+          ),
+        );
+      }
     }
 
     if (hasWallsHere) {
@@ -437,17 +575,32 @@ export function buildHole(
           // alone doesn't distinguish "chord cuts into the lane" (unsafe)
           // from "chord merely closes an outer-ish gap" (safe, needed) --
           // this measures it directly: the chord's own perpendicular
-          // distance from the waypoint itself. If that distance is still
-          // comfortably >= the narrower segment's own half-width (a real
-          // margin below it, not just barely over), a wall along the
-          // chord can't be intruding into the actual rollable lane
-          // (which never gets closer to the waypoint than that
-          // half-width in the first place) -- so it's safe, and, per this
-          // real OOB finding, necessary. Verified against both real
-          // cases: The Finale's join clears the margin (distance
-          // 0.449 vs a 0.40 floor) and gets a wall now; hole 7's real
-          // 88deg turn does NOT clear it (0.352 vs a 0.43 floor) and
-          // correctly still gets none, unchanged from before.
+          // distance from the waypoint itself, as a FRACTION of the
+          // narrower segment's own half-width. A first version of this
+          // fix used a flat 0.05 margin (any chord within 0.05 of the
+          // half-width got a wall) -- wrong, confirmed directly from a
+          // user screenshot: it also fired on The Chicane's two ordinary,
+          // equal-width bends (distance 0.388/0.395 against a 0.42
+          // half-width), building a real wall angled across the corner
+          // that stood up out of the fairway as a visible spike, not the
+          // clean boundary this was supposed to produce. The actual
+          // distinguishing case, worked out from BOTH real examples: for
+          // two EQUAL-width segments, this distance is exactly
+          // `halfWidth * cos(bendAngle / 2)` -- it shrinks smoothly and
+          // substantially with any real bend angle (Chicane's ~45deg/
+          // 40deg turns land at cos(22.5deg)=0.924 and cos(20deg)=0.940
+          // of the half-width -- a genuine, if moderate, angular pinch,
+          // exactly the case this whole no-inner-wall rule exists for).
+          // The Finale's join is a DIFFERENT shape entirely: a width
+          // CHANGE (0.55 -> 0.45) dominates the geometry so completely
+          // that the distance comes out at 0.449 against a 0.45 half-
+          // width -- essentially touching it, a near-parallel width step
+          // wearing a bend's clothing, not a real angular pinch. A tight
+          // ratio threshold (>=99% of the half-width) catches exactly
+          // that near-exact case and nothing looser: Finale clears it
+          // (0.449/0.45 = 99.8%), Chicane's real bends don't (92.4%,
+          // 94.0%), hole 7's real 88deg turn doesn't either (0.352/0.48 =
+          // 73%, unchanged from before this fix existed at all).
           const chordDir = [p2[0] - p1[0], p2[1] - p1[1]];
           const chordLen = Math.hypot(chordDir[0], chordDir[1]);
           if (chordLen > 1e-6) {
@@ -455,8 +608,8 @@ export function buildHole(
             const wpFromP1 = [wp[0] - p1[0], wp[1] - p1[1]];
             const distFromWp = Math.abs(wpFromP1[0] * chordNormal[0] + wpFromP1[1] * chordNormal[1]);
             const minHalfWidth = Math.min(prevSeg.laneHalfWidth, nextSeg.laneHalfWidth);
-            const SAFE_MARGIN = 0.05;
-            if (distFromWp >= minHalfWidth - SAFE_MARGIN) {
+            const SAFE_RATIO = 0.99;
+            if (distFromWp >= minHalfWidth * SAFE_RATIO) {
               bridgeSegment(p1, p2);
             }
           }
@@ -568,6 +721,7 @@ export function teardownHole(world: RAPIER.World, scene: THREE.Scene, built: Bui
       untrackBody(handle.body); // no-op for handles never trackBody'd (most of them) -- see physics.ts
       world.removeRigidBody(handle.body);
     }
+    if (handle.kinematicUpdater) unregisterKinematicUpdater(handle.kinematicUpdater);
     scene.remove(handle.mesh);
   }
 }

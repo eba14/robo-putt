@@ -73,14 +73,14 @@ const RAW_SUM_AMPLITUDE = 0.5 + 0.3 + 0.35;
  * now purely bumps, never dips. The vertex-color tint this feeds is then
  * also always >= the flat fairway's own brightness, never darker --
  * "rolling hills" reads as unambiguous raised terrain from any angle. */
-export function bumpHeight(u: number, v: number): number {
+export function bumpHeight(u: number, v: number, amplitude: number = BUMP_AMPLITUDE): number {
   const taper = (1 - u * u) ** 2;
   const rawSum =
     Math.sin(u * 3.1 + 0.6) * 0.5 +
     Math.sin(v * 4.2 - 0.4) * 0.3 +
     Math.sin((u + v * 0.7) * 2.3) * 0.35;
   const upwardOnly = (rawSum + RAW_SUM_AMPLITUDE) / 2; // remapped to [0, RAW_SUM_AMPLITUDE]
-  return upwardOnly * BUMP_AMPLITUDE * taper;
+  return upwardOnly * amplitude * taper;
 }
 
 /** A real uphill-then-downhill -- one single smooth rise and fall along
@@ -100,9 +100,9 @@ export function bumpHeight(u: number, v: number): number {
  * normalization in buildHillySegment stays valid unchanged. Independent
  * of v (v is unused) -- a real uphill/downhill should feel the same
  * across the whole lane's width, not vary side to side. */
-export function slopeHeight(u: number, _v: number): number {
+export function slopeHeight(u: number, _v: number, amplitude: number = BUMP_AMPLITUDE): number {
   const t = (u + 1) / 2; // remap u in [-1, 1] to [0, 1]
-  return Math.sin(Math.PI * t) * BUMP_AMPLITUDE;
+  return Math.sin(Math.PI * t) * amplitude;
 }
 
 const LENGTH_SEGS = 28; // subdivisions along the segment's length (local x)
@@ -127,6 +127,15 @@ export function buildHillySegment(
   wallHeight: number,
   wallOpts: { friction: number; restitution: number },
   heightFn: (u: number, v: number) => number = bumpHeight,
+  // The actual peak height `heightFn` can produce -- defaults to the
+  // shared BUMP_AMPLITUDE (right for every caller using the default
+  // bumpHeight/slopeHeight unscaled), but a caller passing a SCALED
+  // heightFn closure (course.ts's Rolling Hills, given bigger peaks per
+  // direct user request) must pass the matching bigger value here too --
+  // this is what the vertex-color brightness tint normalizes against, so
+  // a mismatch would either wash the whole hill out to max brightness
+  // (peakAmplitude too small) or make it barely tint at all (too big).
+  peakAmplitude: number = BUMP_AMPLITUDE,
 ): CleanupHandle[] {
   const handles: CleanupHandle[] = [];
   const rotation = yawQuaternion(angleRad);
@@ -221,7 +230,7 @@ export function buildHillySegment(
       // -- a real dark-crater fix, not cosmetic), so t/brightness only
       // ever brighten toward a peak, never darken below the flat
       // fairway's own base color -- there is no "valley" left to darken.
-      const t = Math.max(0, Math.min(1, h / BUMP_AMPLITUDE));
+      const t = Math.max(0, Math.min(1, h / peakAmplitude));
       const brightness = 1 + t * 0.4; // peaks up to ~40% brighter than flat fairway
       colors[ci++] = brightness;
       colors[ci++] = brightness;
@@ -330,10 +339,25 @@ export function buildHillySegment(
       const localHeight = FAIRWAY_TOP_Y + h0;
       const wx = center[0] + forward[0] * along + perp[0] * halfWidth * side;
       const wz = center[1] + forward[1] * along + perp[1] * halfWidth * side;
+      // A real, confirmed gap fixed here (found from a screenshot): each
+      // piece's own half-length is computed from its UNTILTED position
+      // along the wall, but the piece is then rotated by its own local
+      // pitch -- two neighboring pieces with DIFFERENT pitch (exactly
+      // what happens at a valley/crest, where the slope changes fastest)
+      // end up with edges that no longer meet in world space once tilted,
+      // even though they were sized to just touch before any tilt was
+      // applied. The 1.15x margin this used to use was tuned against the
+      // ORIGINAL, gentler default amplitude (0.07) and a shorter
+      // HILLY_WALL_HEIGHT (0.1) -- both since increased (bigger hills,
+      // and taller walls to contain them), which steepens the real
+      // pitch swing between neighbors and reopened the gap. 2.2x gives
+      // real headroom for that steeper swing; verified directly (a
+      // zoomed screenshot of Rolling Hills' actual valley) that the
+      // visible crack is gone.
       handles.push(
         addStaticBox(
           world, scene, wallMaterial,
-          [sampleHalfLen * 1.15, wallHeight / 2, 0.025],
+          [sampleHalfLen * 2.2, wallHeight / 2, 0.025],
           [wx, localHeight + wallHeight / 2, wz],
           { x: pieceQuat.x, y: pieceQuat.y, z: pieceQuat.z, w: pieceQuat.w }, wallOpts,
         ),

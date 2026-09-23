@@ -7,8 +7,16 @@ describe('HOLES roster', () => {
     expect(HOLES.length).toBe(9);
   });
 
-  it('matches the required par sequence exactly (4,4,4,4,3,4,5,3,5)', () => {
-    expect(HOLES.map((h) => h.par)).toEqual([4, 4, 4, 4, 3, 4, 5, 3, 5]);
+  // Direct user request: every hole's par tracks its difficulty tier
+  // exactly, uniformly (easy=3, medium=4, hard=5) -- see coursePath.ts's
+  // own HOLES roster comment for the full reasoning. Was
+  // [4,4,4,4,3,4,5,3,5] before this pass, which mismatched difficulty
+  // for holes 1 (easy, par 4) and 5 (medium, par 3).
+  it('every hole\'s par exactly matches its own difficulty tier (easy=3, medium=4, hard=5)', () => {
+    const expectedPar = { easy: 3, medium: 4, hard: 5 } as const;
+    for (const hole of HOLES) {
+      expect(hole.par, `${hole.name} (${hole.difficulty})`).toBe(expectedPar[hole.difficulty]);
+    }
   });
 
   it('every hole has a unique name', () => {
@@ -100,20 +108,22 @@ describe('HOLES roster', () => {
     expect(hole1.obstacles ?? []).toHaveLength(0);
   });
 
-  it('the holes designed around a bend (Bank Shot, Chicane, Dogleg, Finale) actually bend', () => {
-    // Rolling Hills (4) and The Beam (8) are deliberately straight,
-    // multi-segment holes -- the extra segments exist for the hilly
-    // interior / the open beam, not a turn. Only assert "must bend" for
-    // the holes whose whole identity IS the bend.
-    for (const name of ['Bank Shot', 'The Chicane', 'The Dogleg', 'The Finale']) {
+  it('the holes designed around a bend (Bank Shot, Chicane, Island Green, The Gauntlet, Dogleg, Finale) actually bend', () => {
+    // Rolling Hills (4) and Balancing Act (8, formerly "The Beam") are
+    // deliberately straight, multi-segment holes -- the extra segments
+    // exist for the hilly interior / the narrow-crossing structure, not
+    // a turn. Only assert "must bend" for the holes whose whole identity
+    // IS the bend (Island Green's real U-shape/hairpin and The
+    // Gauntlet's own revamp both added real turns).
+    for (const name of ['Bank Shot', 'The Chicane', 'Island Green', 'The Gauntlet', 'The Dogleg', 'The Finale']) {
       const hole = HOLES.find((h) => h.name === name)!;
       const distinctAngles = new Set(hole.segments.map((s) => s.angleDeg));
       expect(distinctAngles.size, `${name} should have more than one heading`).toBeGreaterThan(1);
     }
   });
 
-  it('Rolling Hills and The Beam are deliberately straight despite having multiple segments', () => {
-    for (const name of ['Rolling Hills', 'The Beam']) {
+  it('Rolling Hills and Balancing Act are deliberately straight despite having multiple segments', () => {
+    for (const name of ['Rolling Hills', 'Balancing Act']) {
       const hole = HOLES.find((h) => h.name === name)!;
       const distinctAngles = new Set(hole.segments.map((s) => s.angleDeg));
       expect(distinctAngles.size).toBe(1);

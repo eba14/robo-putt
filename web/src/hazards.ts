@@ -20,7 +20,7 @@ import RAPIER from '@dimforge/rapier3d-compat';
 
 import * as palette from './palette';
 import { type CleanupHandle, yawQuaternion, addStaticBox, FAIRWAY_TOP_Y } from './geometry';
-import { trackBody } from './physics';
+import { trackBody, registerKinematicUpdater } from './physics';
 import type { Obstacle, HoleSegment } from './coursePath';
 
 export const MIN_OBSTACLE_GAP = 0.13; // meters -- guaranteed clear width on the open side of every obstacle
@@ -47,7 +47,23 @@ function clampSafeSize(requested: number, floor: number, ceiling: number): numbe
 }
 
 export function safeObstacleLength(lateralOffset: number, requestedLength: number, laneHalfWidth: number, minGap = MIN_OBSTACLE_GAP): number {
-  const maxLength = Math.abs(lateralOffset) + laneHalfWidth - minGap;
+  // Two SEPARATE ceilings, not one -- a real, confirmed bug (found from a
+  // user screenshot: a wall obstacle punching straight through the lane's
+  // own perimeter wall, reading as a stray crossing "+" in the middle of
+  // the fairway). The wall is centered at `lateralOffset` and extends
+  // +/-length around that center, so it has TWO ends to keep in bounds,
+  // not one:
+  //  - the OPEN side (away from lateralOffset) must keep a real
+  //    MIN_OBSTACLE_GAP clear -- the only bound this used to compute.
+  //  - the NEAR side (toward lateralOffset, i.e. the same side the
+  //    obstacle is already offset toward) must never reach past the
+  //    lane's own real edge at `laneHalfWidth` -- unbounded before, so a
+  //    lateralOffset+length big enough (0.3+0.35=0.65 against a 0.5
+  //    laneHalfWidth on hole 7's real "The Dogleg" obstacle) sailed
+  //    straight through the segment's own side wall.
+  const openSideCeiling = Math.abs(lateralOffset) + laneHalfWidth - minGap;
+  const ownSideCeiling = laneHalfWidth - Math.abs(lateralOffset);
+  const maxLength = Math.min(openSideCeiling, ownSideCeiling);
   return clampSafeSize(requestedLength, 0.03, maxLength);
 }
 
@@ -432,6 +448,97 @@ function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [numbe
   return { handles: [{ body: postBody, mesh: postMesh }, { body: bladeBody, mesh: bladeMesh }] };
 }
 
+const GATE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.GATE_CAUTION_YELLOW, roughness: 0.55, metalness: 0.15 });
+
+function smoothstep01(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return c * c * (3 - 2 * c);
+}
+
+// Fraction of `period` spent EASING at each rise/drop edge (not an
+// instant teleport, which read as a glitch rather than a mechanical
+// gate when first tried) -- kept a fixed, fairly snappy fraction rather
+// than a fixed second count, so a short/fast cycle doesn't spend most of
+// itself mid-transition.
+const GATE_TRANSITION_FRACTION = 0.08;
+
+/** How "up" (1 = fully raised/blocking, 0 = fully down/hidden) this gate
+ * should be at a given point in its own cycle. The "up" region is
+ * `[0, dutyCycle)` of the cycle, "down" is the rest -- eased in/out over
+ * GATE_TRANSITION_FRACTION at both edges of the up region, including the
+ * wraparound edge (cyclePos re-approaching 0 from the down region is
+ * exactly the next rise, handled for free since this is evaluated fresh
+ * every frame from cyclePos alone, not from any remembered state). */
+function gateRaiseFraction(cyclePos: number, dutyCycle: number): number {
+  if (cyclePos >= dutyCycle) return 0;
+  const rising = smoothstep01(cyclePos / GATE_TRANSITION_FRACTION);
+  const falling = smoothstep01((dutyCycle - cyclePos) / GATE_TRANSITION_FRACTION);
+  return Math.min(rising, falling);
+}
+
+/** A real timed barrier -- rises up out of the floor and drops back down
+ * on a fixed cycle (see coursePath.ts's Obstacle.period/dutyCycle/phase),
+ * instead of sitting still like every other obstacle. Direct user
+ * request: "an interval [obstacle] that puts up a barrier for a couple
+ * seconds before going back down so the ball must be hit at a certain
+ * time"; also used in pairs (two gates, `phase` 0 and 0.5) for hole 7's
+ * "alternative path" fork, where exactly one of two parallel lanes is
+ * ever open.
+ *
+ * Built as a kinematic-POSITION body (unlike the windmill's kinematic-
+ * VELOCITY one) because its motion isn't a constant rate Rapier can just
+ * integrate forever -- it needs to reverse direction on a schedule, which
+ * means something has to keep telling Rapier where it should be right
+ * now. That's what physics.ts's registerKinematicUpdater is for: this
+ * gate's own closure runs once before every real physics step and calls
+ * `setNextKinematicTranslation` with the currently-correct height, so
+ * the collider and the (trackBody-synced) visual mesh can never disagree
+ * about where the gate actually is this instant. */
+function spawnGate(
+  world: RAPIER.World,
+  scene: THREE.Scene,
+  obPos: [number, number],
+  perp: [number, number],
+  laneAngle: number,
+  laneHalfWidth: number,
+  wallHeight: number,
+  lateralOffset: number,
+  requestedLength: number,
+  period: number,
+  dutyCycle: number,
+  phase: number,
+): ObstacleResult {
+  const length = safeObstacleLength(lateralOffset, requestedLength, laneHalfWidth);
+  const gateX = obPos[0] + perp[0] * lateralOffset;
+  const gateZ = obPos[1] + perp[1] * lateralOffset;
+  const halfHeight = wallHeight / 2;
+  const upY = halfHeight;
+  const downY = FAIRWAY_TOP_Y - halfHeight * 2 - 0.02; // tucked fully below the floor, out of the way
+
+  const rotation = yawQuaternion(laneAngle);
+  const body = world.createRigidBody(
+    RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(gateX, downY, gateZ).setRotation(rotation),
+  );
+  world.createCollider(RAPIER.ColliderDesc.cuboid(0.03, halfHeight, length).setFriction(0.4).setRestitution(0.4), body);
+
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.06, halfHeight * 2, length * 2), GATE_MATERIAL);
+  mesh.position.set(gateX, downY, gateZ);
+  mesh.quaternion.set(rotation.x, rotation.y, rotation.z, rotation.w);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  trackBody(body, mesh);
+
+  const update = (elapsedSeconds: number) => {
+    const cyclePos = (((elapsedSeconds / period) + phase) % 1 + 1) % 1; // stays in [0,1) even for a negative phase
+    const raise = gateRaiseFraction(cyclePos, dutyCycle);
+    body.setNextKinematicTranslation({ x: gateX, y: downY + (upY - downY) * raise, z: gateZ });
+  };
+  registerKinematicUpdater(update);
+
+  return { handles: [{ body, mesh, kinematicUpdater: update }] };
+}
+
 /** Direct port of hazards.py's spawn_obstacle dispatch. `obPos` is the
  * obstacle's (x, y) placement, already resolved from its "at" fraction by
  * course.ts's caller. */
@@ -458,6 +565,12 @@ export function spawnObstacle(
       return spawnRamp(world, scene, obPos, laneAngle, laneHalfWidth, obstacle.horizontalRun ?? 0.14, obstacle.height ?? 0.045);
     case 'windmill':
       return spawnWindmill(world, scene, obPos, laneHalfWidth, obstacle.gapFraction ?? 0.55);
+    case 'gate':
+      return spawnGate(
+        world, scene, obPos, perp, laneAngle, laneHalfWidth, wallHeight,
+        obstacle.lateralOffset ?? 0, obstacle.length ?? laneHalfWidth * 0.8,
+        obstacle.period ?? 3, obstacle.dutyCycle ?? 0.5, obstacle.phase ?? 0,
+      );
     default: {
       // A cross-lane bank-shot wall.
       const lateralOffset = obstacle.lateralOffset ?? 0.15;
@@ -620,12 +733,39 @@ export function spawnIslandMound(
     const innerOffset = seg.laneHalfWidth + MOUND_INNER_MARGIN;
     const outerOffset = innerOffset + MOUND_WIDTH;
 
+    // A real, confirmed bug fixed here (found from a screenshot): every
+    // mound slope used to run the segment's own FULL length, all the way
+    // to each waypoint -- fine for the two true open ends of the whole
+    // hole (the tee's own start, the cup's own end), but at an INTERIOR
+    // waypoint (a real bend between two segments), the NEXT segment's own
+    // slope starts from that exact same point too, angled along ITS OWN
+    // (different) heading. Two full-length slopes meeting at a bend point
+    // in different directions don't just touch there -- they visibly
+    // cross through the green's own interior, confirmed directly from a
+    // screenshot (a diagonal "X" of tan slope panels cutting across the
+    // fairway at Island Green's two hairpin turns). Unlike course.ts's
+    // walls (which get a real per-corner miter), this is a much smaller,
+    // purely decorative surface -- insetting each slope's own ends at any
+    // INTERIOR waypoint by a real margin (bigger than MOUND_WIDTH, so the
+    // two neighboring slopes can never reach far enough to cross) is
+    // enough to remove the crossing entirely without needing full miter
+    // geometry. The true open ends (the tee's start, the cup's end) never
+    // get inset -- there's no neighboring segment's slope there to
+    // conflict with, and insetting would just leave a real gap in the
+    // water skirt right where the hole visually starts/ends.
+    const INTERIOR_INSET = MOUND_WIDTH + 0.1;
+    const insetStart = i > 0 ? INTERIOR_INSET : 0;
+    const insetEnd = i < segments.length - 1 ? INTERIOR_INSET : 0;
+    const forward: [number, number] = [Math.cos(rad), Math.sin(rad)];
+    const aInset: [number, number] = [a[0] + forward[0] * insetStart, a[1] + forward[1] * insetStart];
+    const bInset: [number, number] = [b[0] - forward[0] * insetEnd, b[1] - forward[1] * insetEnd];
+
     const lengthSteps = Math.max(2, Math.round(seg.length * 3));
     for (const side of [1, -1] as const) {
-      const topA: [number, number] = [a[0] + perp[0] * innerOffset * side, a[1] + perp[1] * innerOffset * side];
-      const topB: [number, number] = [b[0] + perp[0] * innerOffset * side, b[1] + perp[1] * innerOffset * side];
-      const botA: [number, number] = [a[0] + perp[0] * outerOffset * side, a[1] + perp[1] * outerOffset * side];
-      const botB: [number, number] = [b[0] + perp[0] * outerOffset * side, b[1] + perp[1] * outerOffset * side];
+      const topA: [number, number] = [aInset[0] + perp[0] * innerOffset * side, aInset[1] + perp[1] * innerOffset * side];
+      const topB: [number, number] = [bInset[0] + perp[0] * innerOffset * side, bInset[1] + perp[1] * innerOffset * side];
+      const botA: [number, number] = [aInset[0] + perp[0] * outerOffset * side, aInset[1] + perp[1] * outerOffset * side];
+      const botB: [number, number] = [bInset[0] + perp[0] * outerOffset * side, bInset[1] + perp[1] * outerOffset * side];
       buildSlopeGrid(scene, handles, topA, topB, topY, botA, botB, botY, lengthSteps);
 
       // A real, solid, opaque curb closing the gap between the lane's own
@@ -812,14 +952,69 @@ export function spawnBeamWater(
 
   const WATER_HALF_SPAN = 1.1; // how far the water extends out from the beam on each side
   const size = segLength + 0.6;
+  // Meaningfully below the fairway now, not barely-there (0.0012 before)
+  // -- direct user feedback ("the water elevation is way too low... the
+  // hole itself is way too low"). A real, visible drop reads as an
+  // actual crossing over open water, not a flat sheet at the same height
+  // as everything else -- purely a mesh-position change, no physics
+  // implication at all (this water has never had a collider; falling in
+  // is handled by input.ts's ordinary OOB-below-the-course check once
+  // the ball leaves every real collider's footprint, unaffected by
+  // exactly how far below it visually sits).
+  const WATER_Y = -0.08;
   for (const side of [1, -1]) {
     const geometry = new THREE.PlaneGeometry(size, WATER_HALF_SPAN * 2, 48, 24);
     const mesh = new THREE.Mesh(geometry, makeWaterMaterial(9));
     mesh.quaternion.copy(meshQuat);
     const centerOffset = clearanceHalfWidth + 0.03 + WATER_HALF_SPAN; // +0.03 margin, not flush against the clearance
-    mesh.position.set(mid[0] + perp[0] * centerOffset * side, 0.0012, mid[1] + perp[1] * centerOffset * side);
+    mesh.position.set(mid[0] + perp[0] * centerOffset * side, WATER_Y, mid[1] + perp[1] * centerOffset * side);
     scene.add(mesh);
     handles.push({ mesh });
+
+    // A real barrier curb between the fairway's own edge and the water,
+    // matching spawnIslandMound's WATER_BARRIER_MATERIAL treatment --
+    // direct, repeated user feedback that grass must never sit directly
+    // adjacent to water on EITHER water hole, not just Island Green.
+    // Sits right at the water's own inner edge (clearanceHalfWidth+0.03,
+    // the same gap spawnBeamWater already kept clear to avoid z-fighting)
+    // spanning down to the real fairway edge, so there's no bare-ground
+    // sliver left uncovered between the barrier and the beam itself.
+    //
+    // A real, confirmed bug fixed here (found from a screenshot): the
+    // barrier used to reuse `size` (segLength + 0.6) for its own length,
+    // same as the water plane -- but its perpendicular position is
+    // anchored to THIS segment's own (narrow) laneHalfWidth, which is
+    // only correct along the beam's own real length. In that extra 0.6m
+    // of padding -- which sits ON TOP of the much WIDER neighboring
+    // segments (the start/checkpoint/end, up to 0.5 wide vs the beam's
+    // own 0.16) -- a barrier anchored to the narrow width cut straight
+    // across those wider segments' own real green fairway. The water
+    // plane itself doesn't have this problem (its own offset already
+    // clears every neighbor via clearanceHalfWidth), so only the
+    // barrier's length needed trimming back to the beam's own real
+    // extent, not the water's.
+    const barrierInner = laneHalfWidth;
+    const barrierOuter = clearanceHalfWidth + 0.03;
+    const barrierHalfWidth = (barrierOuter - barrierInner) / 2;
+    if (barrierHalfWidth > 0) {
+      const barrierOffset = (barrierInner + barrierOuter) / 2;
+      // A real retaining-wall face, not a thin lip -- bridges from the
+      // fairway's own top height down to just past the (now much lower,
+      // WATER_Y) water's surface, so there's no bare vertical drop-off
+      // visible underneath a merely-thin curb.
+      const barrierTop = FAIRWAY_TOP_Y;
+      const barrierBottom = WATER_Y - 0.01;
+      const barrierHalfHeight = (barrierTop - barrierBottom) / 2;
+      const barrierMesh = new THREE.Mesh(new THREE.BoxGeometry(segLength, barrierHalfHeight * 2, barrierHalfWidth * 2), WATER_BARRIER_MATERIAL);
+      barrierMesh.position.set(
+        mid[0] + perp[0] * barrierOffset * side, (barrierTop + barrierBottom) / 2, mid[1] + perp[1] * barrierOffset * side,
+      );
+      barrierMesh.quaternion.set(yaw.x, yaw.y, yaw.z, yaw.w);
+      barrierMesh.castShadow = true;
+      barrierMesh.receiveShadow = true;
+      scene.add(barrierMesh);
+      handles.push({ mesh: barrierMesh });
+    }
 
     // A couple of shore-rock accents right at the beam's own edge on this
     // side, same visual language as spawnWaterSurround's rocks.

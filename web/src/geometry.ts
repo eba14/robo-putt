@@ -22,6 +22,12 @@ export const FAIRWAY_TOP_Y = 0.003;
 export interface CleanupHandle {
   body?: RAPIER.RigidBody;
   mesh: THREE.Object3D;
+  // Set only by a kinematic-POSITION obstacle (currently hazards.ts's
+  // timed gate) that registered itself via physics.ts's
+  // registerKinematicUpdater -- teardownHole unregisters it here so a
+  // torn-down hole's gate doesn't keep computing (and discarding) poses
+  // for a body that no longer exists.
+  kinematicUpdater?: (elapsedSeconds: number) => void;
 }
 
 /** Every "forward"/"perp" direction in course.ts and hazards.ts is plain

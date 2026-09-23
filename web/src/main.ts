@@ -163,6 +163,83 @@ scene.add(sun);
 const sky = new THREE.HemisphereLight(0xcfe8ff, 0x4a6a3e, 1.15);
 scene.add(sky);
 
+// --- day/night toggle ------------------------------------------------
+// Direct user request: a toggle in the top-right corner, available from
+// the very start of the game, switching real lighting (not just a color
+// filter) -- the same `sun`/`sky` lights and `scene.background`/`fog`
+// every hole already renders under, just swapped to a dim, cool-toned
+// moonlit profile instead of touching every material in the scene
+// individually (which would mean re-deriving a night variant for every
+// hole's grass/wall/water/sand material, a much bigger and more
+// fragile surface). One real light source change reads as "night"
+// everywhere at once, the same way it would outdoors.
+const DAY_PROFILE = {
+  sunColor: 0xfff4e0, sunIntensity: 3.6,
+  skyColor: 0xcfe8ff, groundColor: 0x4a6a3e, skyIntensity: 1.15,
+  bgTop: '#bfe3ff', bgBottom: '#eaf6ff',
+  fogColor: 0xdcefff,
+  exposure: 1.2,
+};
+const NIGHT_PROFILE = {
+  sunColor: 0xaac4ff, sunIntensity: 0.55,
+  skyColor: 0x18234a, groundColor: 0x0c1a12, skyIntensity: 0.4,
+  bgTop: '#050a1c', bgBottom: '#131c36',
+  fogColor: 0x0a1226,
+  exposure: 0.85,
+};
+
+function applyDayNight(isNight: boolean) {
+  const p = isNight ? NIGHT_PROFILE : DAY_PROFILE;
+  sun.color.setHex(p.sunColor);
+  sun.intensity = p.sunIntensity;
+  sky.color.setHex(p.skyColor);
+  sky.groundColor.setHex(p.groundColor);
+  sky.intensity = p.skyIntensity;
+  scene.background = makeSkyGradient(p.bgTop, p.bgBottom);
+  (scene.fog as THREE.Fog).color.setHex(p.fogColor);
+  renderer.toneMappingExposure = p.exposure;
+}
+
+const SUN_ICON_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#ffb84d" stroke-width="2" stroke-linecap="round">
+  <circle cx="12" cy="12" r="4.5" fill="#ffcf6b" stroke="none" />
+  <path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1" />
+</svg>`;
+const MOON_ICON_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="#cfd8f5" stroke="none">
+  <path d="M20.2 14.6A8.6 8.6 0 1 1 9.4 3.8a7 7 0 0 0 10.8 10.8Z" />
+</svg>`;
+
+const NIGHT_MODE_KEY = 'robo-putt-night-mode';
+let isNight = false;
+try {
+  isNight = localStorage.getItem(NIGHT_MODE_KEY) === '1';
+} catch {
+  // localStorage can throw in some embedded/privacy contexts -- day mode
+  // is a perfectly fine default to just fall back to silently.
+}
+
+const nightToggle = document.createElement('button');
+nightToggle.id = 'night-toggle';
+nightToggle.type = 'button';
+function refreshNightToggle() {
+  nightToggle.innerHTML = isNight ? MOON_ICON_SVG : SUN_ICON_SVG;
+  nightToggle.setAttribute('aria-label', isNight ? 'Switch to day' : 'Switch to night');
+  nightToggle.title = isNight ? 'Switch to day' : 'Switch to night';
+}
+nightToggle.addEventListener('click', () => {
+  isNight = !isNight;
+  applyDayNight(isNight);
+  refreshNightToggle();
+  try {
+    localStorage.setItem(NIGHT_MODE_KEY, isNight ? '1' : '0');
+  } catch {
+    // Same as the read above -- losing the preference across reloads
+    // isn't worth surfacing an error over.
+  }
+});
+refreshNightToggle();
+app.appendChild(nightToggle);
+applyDayNight(isNight);
+
 // --- ground -- a darker, clumpier "rough" (see textures.ts), replacing
 // the earlier flat fill, mirroring generate_textures.py's rough_grass.png
 // as the always-present backdrop distinct from each hole's own fairway.

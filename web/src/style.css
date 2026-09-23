@@ -140,6 +140,34 @@ canvas {
   color: #f87171;
 }
 
+/* Direct user request: a day/night toggle in the top-right corner,
+   available from the start of the game -- a plain round button, not
+   routed through hud-panel's own layout (top-left, game-state-focused)
+   since this controls the scene's lighting directly, not round state. */
+#night-toggle {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(240, 240, 235, 0.25);
+  border-radius: 999px;
+  background: rgba(18, 24, 18, 0.55);
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.1s ease;
+}
+
+#night-toggle:hover {
+  background: rgba(30, 38, 30, 0.75);
+}
+
+#night-toggle:active {
+  transform: scale(0.92);
+}
+
 #hud-banner {
   position: absolute;
   left: 50%;

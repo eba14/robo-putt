@@ -27,3 +27,10 @@ export const CLIFF_EARTH = 0x8a6a44; // the sloped mound face a water hole's gre
 // from the lighter WOOD_RAIL walls -- direct user request that grass
 // never sit directly adjacent to water; see hazards.ts's spawnIslandMound.
 export const WATER_BARRIER_BROWN = 0x3d2817;
+
+// A caution yellow, deliberately distinct from every other course color --
+// the one obstacle that actually MOVES on its own schedule (hazards.ts's
+// spawnGate) should read as "this one's different" at a glance, the same
+// way real barrier-gate hardware uses yellow/black rather than blending
+// into the surroundings.
+export const GATE_CAUTION_YELLOW = 0xd9a520;
