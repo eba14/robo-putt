@@ -35,12 +35,13 @@ import URDFLoader from 'urdf-loader';
 import type { URDFRobot } from 'urdf-loader';
 
 import { initPhysics, createWorld, syncMeshes, stepWorld, drainCollisionStarts } from './physics';
-import { HOLES, STAGE_TEE_XY, holeWorldPosition, cameraFraming } from './course';
+import { HOLES, STAGE_TEE_XY, cameraFraming, defaultAimAngle } from './course';
 import { spawnBall } from './ball';
 import { SwingController, positionStance } from './swing';
 import { attachPutter } from './putter';
 import { HudPanel } from './hud';
 import { AimVisuals } from './aimline';
+import { AimDial } from './aimDial';
 import { RoundController } from './input';
 import { makeRoughTexture } from './textures';
 import { spawnBackgroundLake, spawnMountains, spawnShoreline, GROUND_HALF_EXTENT } from './backdrop';
@@ -400,23 +401,26 @@ scene.add(robot);
 statusEl.remove();
 
 const swing = new SwingController(robot); // also sets the real baked rest pose
-// Face hole 1 by default before the player has touched anything --
-// input.ts's RoundController re-does this live every aim-phase frame;
-// this is just so the very first rendered frame already matches that
-// default instead of momentarily showing the raw bake orientation.
-const firstHoleXY = holeWorldPosition(HOLES[0], STAGE_TEE_XY);
-const toHole = Math.atan2(firstHoleXY[1] - STAGE_TEE_XY[1], firstHoleXY[0] - STAGE_TEE_XY[0]);
-positionStance(robot, STAGE_TEE_XY[0], STAGE_TEE_XY[1], [Math.cos(toHole), Math.sin(toHole)]);
+// Face hole 1's own tee heading by default before the player has touched
+// anything -- input.ts's RoundController re-does this live every
+// aim-phase frame; this is just so the very first rendered frame already
+// matches that default instead of momentarily showing the raw bake
+// orientation. NOT aimed at the cup (see coursePath.ts's defaultAimAngle
+// for why) -- direct user request that the robot's starting facing never
+// gives away the hole's true direction on its own.
+const defaultAngle = defaultAimAngle(HOLES[0]);
+positionStance(robot, STAGE_TEE_XY[0], STAGE_TEE_XY[1], [Math.cos(defaultAngle), Math.sin(defaultAngle)]);
 
 const hud = new HudPanel(app);
 const aimVisuals = new AimVisuals(scene);
+const aimDial = new AimDial(app);
 // Re-frame the camera + orbit target to fit whichever hole is now active
 // -- called once at construction and again after every hole transition.
 // Without this the camera stayed frozen on hole 1's framing all round,
 // which made every later hole hard to even look at properly (on top of a
 // separate, now-fixed geometry bug -- see geometry.ts's yawQuaternion --
 // that had actually misoriented every angled hole's fairway/walls).
-const round = new RoundController(world, scene, robot, ball, swing, hud, aimVisuals, audio, (hole, built) => {
+const round = new RoundController(world, scene, robot, ball, swing, hud, aimVisuals, aimDial, audio, (hole, built) => {
   const frame = cameraFraming(hole, built.teeXY);
   camera.position.set(...frame.position);
   controls.target.set(...frame.target);

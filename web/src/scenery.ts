@@ -14,6 +14,7 @@
  * jank of scenery re-shuffling every time a hole is revisited.
  */
 import * as THREE from 'three';
+import RAPIER from '@dimforge/rapier3d-compat';
 import type { CleanupHandle } from './geometry';
 
 function mulberry32(seed: number) {
@@ -39,7 +40,7 @@ function pick<T>(rand: () => number, items: T[]): T {
   return items[Math.floor(rand() * items.length)];
 }
 
-function spawnTree(scene: THREE.Scene, x: number, z: number, rand: () => number, handles: CleanupHandle[]) {
+function spawnTree(world: RAPIER.World, scene: THREE.Scene, x: number, z: number, rand: () => number, handles: CleanupHandle[]) {
   const scale = 0.8 + rand() * 0.5;
   const trunkHeight = 0.16 * scale;
   const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.014 * scale, 0.02 * scale, trunkHeight, 7), TRUNK_MATERIAL);
@@ -47,6 +48,31 @@ function spawnTree(scene: THREE.Scene, x: number, z: number, rand: () => number,
   trunk.castShadow = true;
   scene.add(trunk);
   handles.push({ mesh: trunk });
+
+  // A real, confirmed bug fixed here (direct user report + screenshot):
+  // every tree used to be mesh-only, no Rapier body at all -- a ball that
+  // left the fairway (over a wall, off a bad ramp shot) could sail
+  // straight through a tree's canopy and settle resting INSIDE it,
+  // visually "stuck," since nothing ever stopped it there. Trees sit
+  // fully outside the playable lane (see spawnScenery's own treeMargin),
+  // so this collider only ever matters for a ball that's already left
+  // the hole's own hazard footprint -- a real, solid obstacle in the
+  // rough instead of a decorative object the ball could phase through.
+  // A single vertical cylinder approximating the combined trunk+canopy
+  // silhouette (a fixed body, not attached to the trunk mesh -- same
+  // "collider doesn't need to hug the mesh exactly" pragmatism this
+  // codebase's other decorative-but-now-solid props use), radius roughly
+  // half the canopy's own spread (solid enough to feel like hitting a
+  // real tree, not so wide it reads as an invisible force field around
+  // bare ground past the visible foliage).
+  const treeRadius = 0.09 * scale;
+  const treeColliderHeight = trunkHeight + 0.22 * scale;
+  const treeBody = world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(x, treeColliderHeight / 2, z));
+  const treeCollider = RAPIER.ColliderDesc.cylinder(treeColliderHeight / 2, treeRadius)
+    .setFriction(0.4)
+    .setRestitution(0.4);
+  world.createCollider(treeCollider, treeBody);
+  handles.push({ body: treeBody, mesh: new THREE.Object3D() }); // no visual mesh -- the trunk/foliage meshes above already show it
 
   const foliageMaterial = pick(rand, FOLIAGE_MATERIALS);
   const clusters = 2 + Math.floor(rand() * 2);
@@ -91,18 +117,59 @@ function spawnRock(scene: THREE.Scene, x: number, z: number, rand: () => number,
 
 let seedCounter = 1;
 
+/** A segment's own rotated-rectangle lane footprint, real margin included
+ * -- see spawnScenery's own comment on why every OTHER segment's rect
+ * (not just the one currently being scattered around) needs checking. */
+export interface LaneRect {
+  center: [number, number];
+  dir: [number, number];
+  halfLen: number;
+  halfWidth: number;
+}
+
+function isInsideAnyLane(x: number, z: number, rects: LaneRect[]): boolean {
+  for (const r of rects) {
+    const dx = x - r.center[0], dz = z - r.center[1];
+    const along = dx * r.dir[0] + dz * r.dir[1];
+    const across = -dx * r.dir[1] + dz * r.dir[0];
+    if (Math.abs(along) <= r.halfLen && Math.abs(across) <= r.halfWidth) return true;
+  }
+  return false;
+}
+
 /**
- * Scatters trees/bushes/rocks in the rough around a hole's lane, clear of
- * the lane itself (laneHalfWidth + a real margin) so nothing ever
- * encroaches on play -- purely decorative and, being mesh-only, could
- * never block a shot physically even if it did overlap.
+ * Scatters trees/bushes/rocks in the rough around ONE segment's own lane,
+ * clear of that segment itself (laneHalfWidth + a real margin) -- but ALSO
+ * re-checked against `allLaneRects` (every segment's own footprint for the
+ * WHOLE hole, not just this one) before a candidate position is accepted.
+ *
+ * A real, confirmed bug fixed here: each call only ever kept new scenery
+ * off its OWN segment's lane -- fine for a straight hole, but a real,
+ * physically consequential bug at any real bend: a spot placed "safely
+ * outside" segment 1's own lane can still land squarely inside segment
+ * 0's actual fairway once the two meet at a sharp enough angle (segment
+ * 1's own "outward" direction can point straight back across segment 0's
+ * lane near the join). Direct, confirmed report: a tree on The Dogleg's
+ * real ~88deg bend spawned at (2.032, -0.238) -- 1.059m clear of segment
+ * 1's own centerline (comfortably outside ITS OWN 0.48 half-width plus
+ * margin) but only 0.238m from segment 0's, deep inside segment 0's real
+ * 0.5-half-width lane. Invisible while scenery was mesh-only (nothing to
+ * collide with), but became a real, ball-deflecting obstacle the moment
+ * trees got solid colliders (this same pass, see spawnTree's own
+ * comment) -- a tree sitting in the middle of the fairway. Fixed with a
+ * real rejection check against every segment's own lane rect (not just
+ * this call's own), retried a few times before giving up on that one
+ * prop -- a slightly sparser scatter near a sharp bend is a fully
+ * acceptable trade for "never spawns inside the playable lane."
  */
 export function spawnScenery(
+  world: RAPIER.World,
   scene: THREE.Scene,
   teeXY: [number, number],
   holeXY: [number, number],
   laneHalfWidth: number,
   elevated: boolean,
+  allLaneRects: LaneRect[] = [],
 ): CleanupHandle[] {
   // Water holes already read as "not empty rough" from the water/shore
   // rocks alone -- trees standing in open water would look wrong, so
@@ -125,6 +192,22 @@ export function spawnScenery(
   const clearMargin = laneHalfWidth + 0.18;
   const spread = laneLength / 2 + 0.6;
 
+  // Retries a candidate (along, side) pick up to MAX_PLACEMENT_ATTEMPTS
+  // times, rejecting any that land inside ANY segment's real lane --
+  // returns null (caller skips that one prop) if every attempt fails,
+  // which only ever happens for a tight/unlucky spot near a sharp bend.
+  const MAX_PLACEMENT_ATTEMPTS = 6;
+  function pickClearSpot(marginFn: () => number): [number, number] | null {
+    for (let attempt = 0; attempt < MAX_PLACEMENT_ATTEMPTS; attempt++) {
+      const along = (rand() * 2 - 1) * spread;
+      const side = (rand() < 0.5 ? -1 : 1) * marginFn();
+      const x = midX + forward[0] * along + perp[0] * side;
+      const z = midY + forward[1] * along + perp[1] * side;
+      if (!isInsideAnyLane(x, z, allLaneRects)) return [x, z];
+    }
+    return null;
+  }
+
   // Trees get their own, larger margin -- clearMargin alone only keeps
   // the *trunk* off the lane, but a tree's canopy (foliage radius up to
   // ~0.14, plus up to ~0.08 of cluster offset) extends well past that;
@@ -133,29 +216,20 @@ export function spawnScenery(
   const treeMargin = clearMargin + 0.22;
   const treeCount = 10 + Math.floor(rand() * 6);
   for (let i = 0; i < treeCount; i++) {
-    const along = (rand() * 2 - 1) * spread;
-    const side = (rand() < 0.5 ? -1 : 1) * (treeMargin + rand() * 0.7);
-    const x = midX + forward[0] * along + perp[0] * side;
-    const z = midY + forward[1] * along + perp[1] * side;
-    spawnTree(scene, x, z, rand, handles);
+    const spot = pickClearSpot(() => treeMargin + rand() * 0.7);
+    if (spot) spawnTree(world, scene, spot[0], spot[1], rand, handles);
   }
 
   const bushCount = 6 + Math.floor(rand() * 5);
   for (let i = 0; i < bushCount; i++) {
-    const along = (rand() * 2 - 1) * spread;
-    const side = (rand() < 0.5 ? -1 : 1) * (clearMargin + rand() * 0.4);
-    const x = midX + forward[0] * along + perp[0] * side;
-    const z = midY + forward[1] * along + perp[1] * side;
-    spawnBush(scene, x, z, rand, handles);
+    const spot = pickClearSpot(() => clearMargin + rand() * 0.4);
+    if (spot) spawnBush(scene, spot[0], spot[1], rand, handles);
   }
 
   const rockCount = 3 + Math.floor(rand() * 4);
   for (let i = 0; i < rockCount; i++) {
-    const along = (rand() * 2 - 1) * spread;
-    const side = (rand() < 0.5 ? -1 : 1) * (clearMargin + rand() * 0.3);
-    const x = midX + forward[0] * along + perp[0] * side;
-    const z = midY + forward[1] * along + perp[1] * side;
-    spawnRock(scene, x, z, rand, handles);
+    const spot = pickClearSpot(() => clearMargin + rand() * 0.3);
+    if (spot) spawnRock(scene, spot[0], spot[1], rand, handles);
   }
 
   return handles;

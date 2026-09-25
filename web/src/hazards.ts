@@ -508,7 +508,12 @@ function spawnGate(
   dutyCycle: number,
   phase: number,
 ): ObstacleResult {
-  const length = safeObstacleLength(lateralOffset, requestedLength, laneHalfWidth);
+  // ownSideGap=0 -- unlike an ordinary wall obstacle (which wants real
+  // clearance on BOTH sides, see safeObstacleLength's own comment), a
+  // gate's whole design is to reach all the way to the real wall on its
+  // own side, sealing that half of the lane shut; only its OPEN side
+  // (still using the default minGap) needs to stay clear.
+  const length = safeObstacleLength(lateralOffset, requestedLength, laneHalfWidth, MIN_OBSTACLE_GAP, 0);
   const gateX = obPos[0] + perp[0] * lateralOffset;
   const gateZ = obPos[1] + perp[1] * lateralOffset;
   const halfHeight = wallHeight / 2;
@@ -952,19 +957,69 @@ export function spawnBeamWater(
 
   const WATER_HALF_SPAN = 1.1; // how far the water extends out from the beam on each side
   const size = segLength + 0.6;
-  // Meaningfully below the fairway now, not barely-there (0.0012 before)
-  // -- direct user feedback ("the water elevation is way too low... the
-  // hole itself is way too low"). A real, visible drop reads as an
-  // actual crossing over open water, not a flat sheet at the same height
-  // as everything else -- purely a mesh-position change, no physics
-  // implication at all (this water has never had a collider; falling in
-  // is handled by input.ts's ordinary OOB-below-the-course check once
-  // the ball leaves every real collider's footprint, unaffected by
-  // exactly how far below it visually sits).
-  const WATER_Y = -0.08;
+  // A real, confirmed bug fixed here (found from a screenshot: "I see mud
+  // instead of water"): pushing this to a dramatically lower Y (-0.08,
+  // "meaningfully below the fairway," a direct response to earlier
+  // feedback that the water read as "a flat sheet at the same height as
+  // everything else") put the water BELOW main.ts's own always-present
+  // rough ground plane -- a single, opaque, whole-course-spanning mesh
+  // sitting at exactly y=0 (confirmed directly, not assumed: no
+  // .position.set call on it at all, so it's at THREE's own default
+  // origin). That ground plane deliberately occludes anything below it
+  // within its own footprint -- backdrop.ts's spawnBackgroundLake uses
+  // this exact same mechanism on purpose, at the whole-course scale, so
+  // the lake only shows past the ground's own edge. This water sits well
+  // inside that footprint (nowhere near GROUND_HALF_EXTENT's edge), so
+  // the SAME mechanism was silently hiding it entirely -- what actually
+  // rendered at every pixel over the water's true position was the
+  // ground's own opaque "rough" texture, which reads as exactly the dark
+  // brown "mud" reported, not a bug in the water shader itself (confirmed
+  // separately: the mesh exists, is visible, correctly positioned/sized
+  // horizontally -- this is purely a Y-ordering occlusion, not a missing
+  // or misconfigured mesh).
+  //
+  // The real fix has to satisfy two constraints that don't leave much
+  // room to negotiate: clear of the ground (y=0, from below) AND clear of
+  // the fairway (FAIRWAY_TOP_Y=0.003, from above) enough to read as
+  // "below the fairway," not exactly z-fighting either one. 0.0012 (the
+  // ORIGINAL value, before the -0.08 change) sat inside that same tiny
+  // window and reportedly z-fought -- but that z-fighting was against the
+  // FAIRWAY specifically, from back when this water's own horizontal
+  // clearance was still wrong (see this function's own docstring on the
+  // clearanceHalfWidth bug) and it sat partly UNDER a neighboring pad's
+  // real fairway geometry. That horizontal bug is long since fixed -- the
+  // water's inner edge now starts well past every neighboring segment's
+  // own fairway, so there is no nearby coplanar fairway geometry left to
+  // z-fight against at this Y at all, regardless of amplitude. WATER_Y
+  // itself only needs to clear the flat, single-Y ground plane below it,
+  // with real margin for the wave shader's own vertical displacement.
+  //
+  // A real, confirmed follow-up bug fixed here, found from a second
+  // screenshot after the fix above: 0.0015 was still too tight against
+  // the ground -- small, irregular green patches (the ground's own
+  // texture) showed through the water at the wave's own lowest troughs,
+  // which dip amplitudeScale * ~0.001 below WATER_Y (the sum of the
+  // shader's three wave terms); at amplitudeScale=2 that's up to ~0.002,
+  // enough to swing WATER_Y-0.0015 momentarily negative -- back below
+  // the ground. Raised to FAIRWAY_TOP_Y itself (0.003) with the
+  // amplitude cut again (2 -> 1): worst-case trough is now
+  // 0.003-0.001=0.002, comfortably positive.
+  const WATER_Y = FAIRWAY_TOP_Y;
+  // A real, visible danger drop still comes from the BARRIER's own
+  // height (below), which spans down to a fixed depth independent of the
+  // water surface's own Y -- decoupled on purpose, so the barrier can
+  // still read as a genuine cliff/retaining wall without needing the
+  // water surface itself to sit anywhere near that same depth (which is
+  // exactly what broke visibility above).
+  const BARRIER_BOTTOM_Y = -0.05;
   for (const side of [1, -1]) {
     const geometry = new THREE.PlaneGeometry(size, WATER_HALF_SPAN * 2, 48, 24);
-    const mesh = new THREE.Mesh(geometry, makeWaterMaterial(9));
+    // amplitudeScale dropped 9 -> 1 (see WATER_Y's own comment for the
+    // exact margin math): the wider scale was tuned for the old, much-
+    // lower WATER_Y, where the water had no nearby opaque surface to dip
+    // into -- sitting deliberately close above the ground plane now to
+    // stay visible means any real wave trough needs to stay clear of it.
+    const mesh = new THREE.Mesh(geometry, makeWaterMaterial(1));
     mesh.quaternion.copy(meshQuat);
     const centerOffset = clearanceHalfWidth + 0.03 + WATER_HALF_SPAN; // +0.03 margin, not flush against the clearance
     mesh.position.set(mid[0] + perp[0] * centerOffset * side, WATER_Y, mid[1] + perp[1] * centerOffset * side);
@@ -999,11 +1054,14 @@ export function spawnBeamWater(
     if (barrierHalfWidth > 0) {
       const barrierOffset = (barrierInner + barrierOuter) / 2;
       // A real retaining-wall face, not a thin lip -- bridges from the
-      // fairway's own top height down to just past the (now much lower,
-      // WATER_Y) water's surface, so there's no bare vertical drop-off
-      // visible underneath a merely-thin curb.
+      // fairway's own top height down to BARRIER_BOTTOM_Y, a fixed real
+      // depth independent of the water surface's own (now deliberately
+      // shallow, for visibility) Y -- see this function's own WATER_Y
+      // comment for why those two are no longer the same number. The
+      // barrier's own height is what actually reads as "a real drop,"
+      // regardless of exactly how deep the water surface itself sits.
       const barrierTop = FAIRWAY_TOP_Y;
-      const barrierBottom = WATER_Y - 0.01;
+      const barrierBottom = BARRIER_BOTTOM_Y;
       const barrierHalfHeight = (barrierTop - barrierBottom) / 2;
       const barrierMesh = new THREE.Mesh(new THREE.BoxGeometry(segLength, barrierHalfHeight * 2, barrierHalfWidth * 2), WATER_BARRIER_MATERIAL);
       barrierMesh.position.set(

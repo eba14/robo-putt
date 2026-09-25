@@ -89,3 +89,37 @@ export function addStaticBox(
 
   return { body, mesh };
 }
+
+/** Same fixed-box collider as addStaticBox, but no THREE.Mesh at all --
+ * for callers building their OWN, separate, smooth visual for a run of
+ * many small boxes (see terrain.ts's buildHillySegment, whose terrain-
+ * following wall used to render each of its many tilted box samples as
+ * its own independent, flat-shaded mesh: geometrically flush with zero
+ * gaps -- confirmed directly, a full height/position dump along the
+ * whole run showed perfectly continuous values -- but each box's own
+ * independently-angled flat faces still visibly read as a faceted,
+ * "stepped block" silhouette rather than a smooth curve, a real lighting/
+ * shading artifact distinct from (and left unexplained by) any actual
+ * geometry gap or overlap). Physics doesn't need to care about this --
+ * many separate box colliders are exactly as correct as one smooth
+ * strip -- so only the mesh side needed replacing. */
+export function addStaticBoxColliderOnly(
+  world: RAPIER.World,
+  halfExtents: [number, number, number],
+  position: [number, number, number],
+  rotation: { x: number; y: number; z: number; w: number },
+  opts: { friction: number; restitution: number; restitutionCombineRule?: RAPIER.CoefficientCombineRule },
+): RAPIER.RigidBody {
+  const [hx, hy, hz] = halfExtents;
+  const [x, y, z] = position;
+
+  const bodyDesc = RAPIER.RigidBodyDesc.fixed().setTranslation(x, y, z).setRotation(rotation);
+  const body = world.createRigidBody(bodyDesc);
+  const colliderDesc = RAPIER.ColliderDesc.cuboid(hx, hy, hz)
+    .setFriction(opts.friction)
+    .setRestitution(opts.restitution);
+  if (opts.restitutionCombineRule !== undefined) colliderDesc.setRestitutionCombineRule(opts.restitutionCombineRule);
+  world.createCollider(colliderDesc, body);
+
+  return body;
+}

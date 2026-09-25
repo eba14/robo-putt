@@ -14,17 +14,17 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import * as palette from './palette';
 import { makeFairwayTexture } from './textures';
 import { spawnObstacle, spawnIslandMound, spawnBeamWater, type SandZone } from './hazards';
-import { type CleanupHandle, yawQuaternion, addStaticBox, FAIRWAY_TOP_Y } from './geometry';
+import { type CleanupHandle, yawQuaternion, addStaticBox, addStaticBoxColliderOnly, FAIRWAY_TOP_Y } from './geometry';
 import { buildHillySegment, bumpHeight, slopeHeight } from './terrain';
-import { spawnScenery } from './scenery';
+import { spawnScenery, type LaneRect } from './scenery';
 import { untrackBody, unregisterKinematicUpdater } from './physics';
 import {
   type Hole, type HoleSegment, type Obstacle, HOLES, STAGE_TEE_XY, BALL_RADIUS, BALL_SPAWN_Y,
-  DEFAULT_LANE_HALF_WIDTH, walkSegments, holeWorldPosition, resolvePathFraction, cameraFraming,
+  DEFAULT_LANE_HALF_WIDTH, walkSegments, holeWorldPosition, resolvePathFraction, cameraFraming, defaultAimAngle,
 } from './coursePath';
 
 export type { Hole, HoleSegment, Obstacle };
-export { HOLES, STAGE_TEE_XY, BALL_RADIUS, BALL_SPAWN_Y, DEFAULT_LANE_HALF_WIDTH, holeWorldPosition, cameraFraming };
+export { HOLES, STAGE_TEE_XY, BALL_RADIUS, BALL_SPAWN_Y, DEFAULT_LANE_HALF_WIDTH, holeWorldPosition, cameraFraming, defaultAimAngle };
 
 const FAIRWAY_MATERIAL = new THREE.MeshStandardMaterial({ map: makeFairwayTexture(), roughness: 0.9 });
 // A flat, solid-color fill (SAME base tone as the fairway texture's own
@@ -245,7 +245,8 @@ export function buildHole(
     const centerAdjust = (padEnd - padStart) / 2;
     const fairwayCenter: [number, number] = [segMid[0] + forward[0] * centerAdjust, segMid[1] + forward[1] * centerAdjust];
 
-    if (seg.terrain === 'hills' || seg.terrain === 'slope') {
+    const isHillySegment = seg.terrain === 'hills' || seg.terrain === 'slope';
+    if (isHillySegment) {
       // `seg.terrainAmplitude` lets one hole's terrain crest higher than
       // the shared default (direct user request: "hole 4 should have
       // bigger heights with the hills... the hills' peak are a bit
@@ -299,7 +300,24 @@ export function buildHole(
       }
     }
 
-    if (hasWallsHere) {
+    // A real, confirmed bug fixed here (found via direct raycast
+    // identification, not a guess, after multiple earlier fixes aimed at
+    // the CORNER/bridge pieces failed to explain a persistent "stub"
+    // report): this ran completely unconditionally, regardless of the
+    // isHillySegment branch above -- so a hills/slope segment got BOTH
+    // its own correct, terrain-following walls (buildHillySegment's own
+    // ribbon, built above) AND a second, completely separate, ordinary
+    // FLAT wall pair right on top of it (segHalfLength long, WALL_HEIGHT
+    // tall, positioned by this segment's own plain 2D perp -- no terrain
+    // awareness at all). Two real, independent wall systems occupying the
+    // same footprint the whole length of every hills/slope segment, not
+    // just at its two corners -- confirmed directly: a raycast at the
+    // exact pixel of a still-unexplained "stub" (after the corner-bridge
+    // AND terrain-ribbon fixes had already landed) hit a `Y=0.05`,
+    // `1.2m`-long ordinary box sitting mid-segment, nowhere near either
+    // corner. Skipped for hills/slope segments now -- buildHillySegment's
+    // own walls are the only ones that segment should ever get.
+    if (hasWallsHere && !isHillySegment) {
       const perp: [number, number] = [-Math.sin(rad), Math.cos(rad)];
       handles.push(
         addStaticBox(
@@ -534,17 +552,71 @@ export function buildHole(
 
         if (!hasWallsBothSides) continue; // no walls on this hole's join -- floor fan above still built, nothing more to do
 
+        // A real, confirmed bug fixed here (found from a screenshot): this
+        // always built at the flat WALL_HEIGHT (0.1), even when bridging
+        // a corner next to a hills/slope segment, whose OWN walls are
+        // built at the much taller HILLY_WALL_HEIGHT (0.3, see terrain.ts's
+        // buildHillySegment) -- a short, stubby, flat-topped box sitting
+        // right where a tall terrain-following wall curves down to meet
+        // it, reading as a stray extra block rather than a continuous
+        // wall (confirmed directly: a collider dump at the exact corner
+        // showed the bridge piece's own half-height at 0.05, y-centered
+        // at 0.05, right next to slope wall pieces half-height 0.15,
+        // y-centered up to 0.214 -- a real, not imagined, height
+        // mismatch). Matching neighborIsSloped's own height here is what
+        // the corner actually needs to read as one continuous barrier.
+        const bridgeHeight = neighborIsSloped ? HILLY_WALL_HEIGHT : WALL_HEIGHT;
+        // A real, confirmed bug fixed here (found from a screenshot, after
+        // the height-mismatch fix above already landed): even with the
+        // right height, this was still a full THREE.BoxGeometry -- a real
+        // 3D block with 6 hard-edged, independently flat-shaded faces.
+        // Sitting right where terrain.ts's own wall is now a single smooth
+        // ribbon mesh (see buildHillySegment's own history -- the exact
+        // same "stub" complaint, fixed there by replacing many small boxes
+        // with one smooth strip), this lone box's own sharp face-to-face
+        // edges read as a stray "+"/cross shape against its now-smooth
+        // neighbor, confirmed directly from a follow-up screenshot at
+        // this exact corner. Same fix, same reasoning: a thin ribbon (an
+        // outer face + a top cap, real vertex positions, no boxy side/end
+        // caps) instead of a solid block -- the collider stays a real box
+        // (physics doesn't care), only the visual changes.
         const bridgeSegment = (a: [number, number], b: [number, number]) => {
           const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
           if (len < 0.005) return;
           const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
           const mid: [number, number] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-          handles.push(
-            addStaticBox(
-              world, scene, WALL_MATERIAL, [len / 2 + WALL_THICKNESS, WALL_HEIGHT / 2, WALL_THICKNESS],
-              [mid[0], WALL_HEIGHT / 2, mid[1]], yawQuaternion(ang), wallOpts,
-            ),
+          const halfLen = len / 2 + WALL_THICKNESS;
+          const body = addStaticBoxColliderOnly(
+            world, [halfLen, bridgeHeight / 2, WALL_THICKNESS],
+            [mid[0], bridgeHeight / 2, mid[1]], yawQuaternion(ang), wallOpts,
           );
+          handles.push({ body, mesh: new THREE.Object3D() });
+
+          const dir: [number, number] = [Math.cos(ang), Math.sin(ang)];
+          const perp: [number, number] = [-Math.sin(ang), Math.cos(ang)];
+          const positions: number[] = [];
+          const indices: number[] = [];
+          for (const t of [-halfLen, halfLen]) {
+            const cx = mid[0] + dir[0] * t, cz = mid[1] + dir[1] * t;
+            const ox = cx + perp[0] * WALL_THICKNESS, oz = cz + perp[1] * WALL_THICKNESS;
+            const ix = cx - perp[0] * WALL_THICKNESS, iz = cz - perp[1] * WALL_THICKNESS;
+            positions.push(ox, 0, oz, ox, bridgeHeight, oz, ix, bridgeHeight, iz, ix, 0, iz);
+          }
+          indices.push(0, 4, 1, 1, 4, 5); // outer face
+          indices.push(1, 5, 2, 2, 5, 6); // top cap
+          indices.push(3, 1, 0, 3, 2, 1); // near-end cap (t=-halfLen)
+          indices.push(4, 5, 7, 5, 6, 7); // far-end cap (t=+halfLen)
+          const bridgeGeometry = new THREE.BufferGeometry();
+          bridgeGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+          bridgeGeometry.setIndex(indices);
+          bridgeGeometry.computeVertexNormals();
+          const bridgeMaterial = (WALL_MATERIAL as THREE.MeshStandardMaterial).clone();
+          bridgeMaterial.side = THREE.DoubleSide;
+          const bridgeMesh = new THREE.Mesh(bridgeGeometry, bridgeMaterial);
+          bridgeMesh.castShadow = true;
+          bridgeMesh.receiveShadow = true;
+          scene.add(bridgeMesh);
+          handles.push({ mesh: bridgeMesh });
         };
 
         if (miter) {
@@ -702,9 +774,23 @@ export function buildHole(
   // for water holes (elevated islands or the open-sided beam hazard),
   // where standing in open water would look wrong.
   if (!hole.elevated && !hole.hasWaterHazard) {
+    // Every segment's own real lane footprint, for the WHOLE hole -- see
+    // scenery.ts's spawnScenery for why each per-segment scatter call
+    // needs to check against ALL of these, not just its own segment.
+    const allLaneRects: LaneRect[] = hole.segments.map((seg, i) => {
+      const a = waypoints[i];
+      const b = waypoints[i + 1];
+      const rad = Math.atan2(b[1] - a[1], b[0] - a[0]);
+      return {
+        center: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2],
+        dir: [Math.cos(rad), Math.sin(rad)],
+        halfLen: seg.length / 2 + 0.2,
+        halfWidth: seg.laneHalfWidth + 0.1,
+      };
+    });
     for (let i = 0; i < hole.segments.length; i++) {
       const seg = hole.segments[i];
-      handles.push(...spawnScenery(scene, waypoints[i], waypoints[i + 1], seg.laneHalfWidth, false));
+      handles.push(...spawnScenery(world, scene, waypoints[i], waypoints[i + 1], seg.laneHalfWidth, false, allLaneRects));
     }
   }
 

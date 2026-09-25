@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { HOLES, STAGE_TEE_XY, walkSegments, holeWorldPosition, resolvePathFraction, cameraFraming } from '../../src/coursePath';
-import { safeObstacleLength, safeSandRadius, safeIslandRadius, safeWindmillBladeHalfLength } from '../../src/hazards';
+import { safeObstacleLength, safeSandRadius, safeIslandRadius, safeWindmillBladeHalfLength, MIN_OBSTACLE_GAP } from '../../src/hazards';
 
 describe('HOLES roster', () => {
   it('has exactly 9 holes', () => {
@@ -162,6 +162,19 @@ describe('every hole\'s real obstacles survive their safe-size clamp unchanged',
           }
           case 'ramp':
             break; // spawnRamp uses laneHalfWidth directly, no clamp involved
+          case 'gate': {
+            // Matches spawnGate's own real call exactly -- ownSideGap=0,
+            // NOT the default (see safeObstacleLength's own comment on
+            // why): a gate is designed to reach the real wall on its own
+            // side (sealing that half of the lane shut), only its open
+            // side needs the ordinary MIN_OBSTACLE_GAP. Checking this
+            // against the same (shared, non-gate-aware) default branch's
+            // margin would report a real, working gate as "shrunk."
+            const lateralOffset = ob.lateralOffset ?? 0.15;
+            const requested = ob.length ?? 0.15;
+            expect(safeObstacleLength(lateralOffset, requested, laneHalfWidth, MIN_OBSTACLE_GAP, 0), `${hole.name} gate length`).toBeCloseTo(requested, 9);
+            break;
+          }
           default: {
             // The un-named default case in spawnObstacle -- a cross-lane wall.
             const lateralOffset = ob.lateralOffset ?? 0.15;

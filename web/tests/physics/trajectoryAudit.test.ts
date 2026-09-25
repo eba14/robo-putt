@@ -412,6 +412,54 @@ function hillyAmplitudeScaleAt(x: number, z: number, rects: ReturnType<typeof hi
   return 0;
 }
 
+/** Rotated-rectangle footprint of every segment's own real lane (not just
+ * hills/slope ones) -- used to tell "still on the course" from "already
+ * out in the rough" apart. A real, confirmed gap found here: scenery.ts's
+ * trees used to be mesh-only (no collider at all), so a ball that left
+ * the fairway just sailed through them; direct user report + screenshot
+ * that a ball could visibly rest INSIDE a tree's canopy. Fixed at the
+ * source (see scenery.ts's spawnTree) by giving every tree a real fixed
+ * cylinder collider -- but that means a ball bouncing off one now
+ * produces a completely legitimate lateral-kick/vertical-spike signature
+ * this audit was never designed to see, since it previously only ever
+ * modeled the fairway/wall/ramp/windmill geometry actually on the course.
+ * Rather than also modeling every procedurally-scattered tree position
+ * (deterministic per hole, but not worth duplicating scenery.ts's own
+ * placement math here), this rect check draws the same line the game
+ * itself does: once a ball is genuinely outside every segment's own real
+ * lane footprint, it's in the rough, where trees/rocks/bushes are all
+ * real, solid, and none of this audit's business -- only anomalies still
+ * on the actual playable course get flagged. A small margin (0.1, past
+ * WALL_THICKNESS/2 + ball radius) keeps a real in-bounds wall bounce from
+ * ever being excluded by this. */
+function laneRects(hole: Hole): { center: [number, number]; dir: [number, number]; halfLen: number; halfWidth: number }[] {
+  const { waypoints } = walkSegments(hole.segments, STAGE_TEE_XY);
+  const rects: { center: [number, number]; dir: [number, number]; halfLen: number; halfWidth: number }[] = [];
+  for (let i = 0; i < hole.segments.length; i++) {
+    const seg = hole.segments[i];
+    const a = waypoints[i];
+    const b = waypoints[i + 1];
+    const rad = Math.atan2(b[1] - a[1], b[0] - a[0]);
+    rects.push({
+      center: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2],
+      dir: [Math.cos(rad), Math.sin(rad)],
+      halfLen: seg.length / 2 + 0.2, // generous -- covers the tee/cup end padding and corner wedges
+      halfWidth: seg.laneHalfWidth + 0.1,
+    });
+  }
+  return rects;
+}
+
+function isWithinAnyLane(x: number, z: number, rects: ReturnType<typeof laneRects>): boolean {
+  for (const r of rects) {
+    const dx = x - r.center[0], dz = z - r.center[1];
+    const along = dx * r.dir[0] + dz * r.dir[1];
+    const across = -dx * r.dir[1] + dz * r.dir[0];
+    if (Math.abs(along) <= r.halfLen && Math.abs(across) <= r.halfWidth) return true;
+  }
+  return false;
+}
+
 /** Rolls one launch through a built hole, stepping real physics one
  * TIMESTEP at a time (not the render-frame accumulator), recording an
  * anomaly for any single-step change that isn't explained by a nearby
@@ -426,6 +474,7 @@ function auditLaunch(
   exclusionZones: ReturnType<typeof obstacleExclusionZones>,
   walls: ReturnType<typeof wallLines>,
   hillyRects: ReturnType<typeof hillySegmentRects>,
+  laneR: ReturnType<typeof laneRects>,
   anomalies: Anomaly[],
 ) {
   ball.body.setTranslation({ x: STAGE_TEE_XY[0], y: BALL_SPAWN_Y, z: STAGE_TEE_XY[1] }, true);
@@ -494,7 +543,7 @@ function auditLaunch(
       // rules only ever pull actual restitution DOWN from 0.7, never up.
       const fallSpeedBefore = Math.max(0, -before.y);
       const legitimateReboundBound = fallSpeedBefore * 1.7 + 0.3;
-      if (vyJump > legitimateReboundBound) {
+      if (vyJump > legitimateReboundBound && isWithinAnyLane(pos.x, pos.z, laneR)) {
         const zoneClearance = clearanceFromExclusionZones(pos.x, pos.z, exclusionZones);
         const wallDist = distanceToNearestWall(pos.x, pos.z, walls);
         if (zoneClearance > 0 && wallDist > WALL_PROXIMITY_EXCLUSION) {
@@ -518,7 +567,7 @@ function auditLaunch(
       // can legitimately deflect a ball sideways too -- same looser
       // threshold reasoning as the vertical check above.
       const lateralThresholdDeg = onHills ? MAX_SANE_LATERAL_DIRECTION_CHANGE_DEG * 2 * hillyAmplitudeScale : MAX_SANE_LATERAL_DIRECTION_CHANGE_DEG;
-      if (Math.abs(deltaDeg) > lateralThresholdDeg) {
+      if (Math.abs(deltaDeg) > lateralThresholdDeg && isWithinAnyLane(pos.x, pos.z, laneR)) {
         const wallDist = distanceToNearestWall(pos.x, pos.z, walls);
         // Windmill blades are the real, moving obstacle here -- a ball
         // clipped by one can legitimately reverse direction outright
@@ -567,6 +616,7 @@ describe('every hole is free of unexplained velocity spikes/kicks (automated, no
       const exclusionZones = obstacleExclusionZones(hole);
       const walls = wallLines(hole);
       const hillyRects = hillySegmentRects(hole);
+      const laneR = laneRects(hole);
 
       const baseAngle = Math.atan2(built.holeXY[1] - STAGE_TEE_XY[1], built.holeXY[0] - STAGE_TEE_XY[0]);
       const anomalies: Anomaly[] = [];
@@ -580,7 +630,7 @@ describe('every hole is free of unexplained velocity spikes/kicks (automated, no
         for (const angleOffsetDeg of [0, -15, 15, -30, 30]) {
           const angle = baseAngle + (angleOffsetDeg * Math.PI) / 180;
           const direction: [number, number] = [Math.cos(angle), Math.sin(angle)];
-          auditLaunch(world, ball, hole, `${speed}m/s @ ${angleOffsetDeg}deg`, direction, speed, exclusionZones, walls, hillyRects, anomalies);
+          auditLaunch(world, ball, hole, `${speed}m/s @ ${angleOffsetDeg}deg`, direction, speed, exclusionZones, walls, hillyRects, laneR, anomalies);
         }
       }
 

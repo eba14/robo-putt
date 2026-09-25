@@ -101,6 +101,20 @@ export function holeWorldPosition(hole: Hole, teeXY: [number, number] = STAGE_TE
   return waypoints[waypoints.length - 1];
 }
 
+/** The robot's default facing at the start of a hole, before the player
+ * has touched the aim dial/arrows -- direct user request: it used to
+ * always point exactly at the cup, a free giveaway of the correct
+ * direction (especially bad on any bent hole, where "aimed at the hole"
+ * also silently reveals the turn). The tee segment's own heading is a
+ * neutral "facing down the fairway" default instead -- on a straight
+ * hole that's unavoidably the same direction anyway (nothing to hide
+ * there), but on every bent hole it's a real, different angle from the
+ * true cup direction, same as a real player would only know "which way
+ * is roughly forward," not the exact line to the pin. */
+export function defaultAimAngle(hole: Hole): number {
+  return THREE.MathUtils.degToRad(hole.segments[0].angleDeg);
+}
+
 /** Resolves a 0..1 fraction of the WHOLE path into a world position and
  * that point's local segment heading/half-width -- used for obstacle
  * placement so a wall/ramp on a bent hole orients to the segment it's
@@ -219,11 +233,11 @@ export const HOLES: Hole[] = [
     // roster's shortest to keep the "length scales with par tier"
     // invariant (tests/unit/coursePath.test.ts) true, not just its par
     // number.
-    name: 'The Long Green', difficulty: 'easy', par: 3, radius: 0.07,
+    name: 'The Long Green', difficulty: 'easy', par: 3, radius: 0.06,
     segments: [{ length: 2.8, angleDeg: 0, laneHalfWidth: 0.38 }],
   },
   {
-    name: 'Bank Shot', difficulty: 'medium', par: 4, radius: 0.07,
+    name: 'Bank Shot', difficulty: 'medium', par: 4, radius: 0.06,
     segments: [
       { length: 1.6, angleDeg: 0, laneHalfWidth: 0.5 },
       { length: 1.7, angleDeg: 30, laneHalfWidth: 0.48 },
@@ -235,17 +249,25 @@ export const HOLES: Hole[] = [
     // segment 0 instead, so the two don't crowd the same stretch.
     obstacles: [
       { shape: 'sand', at: 0.3, radius: 0.15 },
-      // length was 0.3 -- hazards.ts's safeObstacleLength fix (a real bug:
-      // this wall's own outer end could reach past the lane's real edge
-      // and through the perimeter wall, confirmed on hole 7's much more
-      // visible case) now safely caps this exact lateralOffset/laneHalfWidth
-      // combination at 0.26; 0.25 keeps a small margin under that rather
-      // than sitting exactly on the new ceiling.
-      { at: 0.62, lateralOffset: 0.22, length: 0.25 },
+      // lateralOffset/length reworked -- a real, confirmed bug (found from
+      // a screenshot: this wall read as a broken, merged notch cut into
+      // the perimeter wall it's offset toward, not a distinct obstacle).
+      // The OLD safeObstacleLength ceiling (0.26, letting length=0.25
+      // land the wall's own edge just 0.01m short of the real perimeter
+      // wall) had no safety margin on the side toward the wall at all --
+      // fixed at the source in hazards.ts (ownSideCeiling now subtracts
+      // MIN_OBSTACLE_GAP same as the open side already did), which caps
+      // THIS exact lateralOffset/laneHalfWidth combination much tighter
+      // (0.13). Rather than let the clamp silently shrink a still-offset
+      // 0.22 obstacle down to a barely-there 0.13 stub, lateralOffset
+      // moved in to 0.15 -- a real, visible gap now on both sides, with
+      // still a substantial 0.2 length (comfortably under its new 0.2
+      // ceiling) to putt around.
+      { at: 0.62, lateralOffset: 0.15, length: 0.2 },
     ],
   },
   {
-    name: 'The Chicane', difficulty: 'medium', par: 4, radius: 0.065,
+    name: 'The Chicane', difficulty: 'medium', par: 4, radius: 0.055,
     // Mirrored (every angleDeg negated) from the original S-shape --
     // direct user request to reflect the zigzag the other way. Lengths/
     // widths/terrain/obstacle fractions are all unchanged, so this is a
@@ -266,7 +288,7 @@ export const HOLES: Hole[] = [
     obstacles: [{ shape: 'ramp', at: 0.85 }],
   },
   {
-    name: 'Rolling Hills', difficulty: 'medium', par: 4, radius: 0.07,
+    name: 'Rolling Hills', difficulty: 'medium', par: 4, radius: 0.06,
     // THREE consecutive hills segments (not one long one) -- direct user
     // request ("3 CONSECUTIVE HILLS TOTAL"). Each segment still tapers
     // flush to flat at its own start/end by construction (terrain.ts's
@@ -321,7 +343,7 @@ export const HOLES: Hole[] = [
     // ends at an INTERIOR waypoint by a real margin, so two neighboring
     // slopes can never reach far enough to cross -- re-verified directly
     // via a fresh screenshot after the fix, not just assumed fixed.
-    name: 'Island Green', difficulty: 'hard', par: 5, radius: 0.075,
+    name: 'Island Green', difficulty: 'hard', par: 5, radius: 0.065,
     elevated: true,
     segments: [
       { length: 1.6, angleDeg: 0, laneHalfWidth: 0.42 },
@@ -350,7 +372,7 @@ export const HOLES: Hole[] = [
     // already documents for why IT stays off its own slope segment),
     // so this hole's hazards sit on the flat segments immediately
     // before/after the hills instead.
-    name: 'The Gauntlet', difficulty: 'hard', par: 5, radius: 0.065,
+    name: 'The Gauntlet', difficulty: 'hard', par: 5, radius: 0.055,
     segments: [
       { length: 1.1, angleDeg: 10, laneHalfWidth: 0.42 },
       { length: 1.4, angleDeg: 10, laneHalfWidth: 0.42, terrain: 'hills', terrainAmplitude: 0.09 },
@@ -364,16 +386,21 @@ export const HOLES: Hole[] = [
     // engage the windmill at all, so alternating sides forces a real
     // crossing through its sweep. Both sit on segment 0 (flat), well
     // before the hills segment begins.
+    // length dropped 0.15 -> 0.12 on both -- hazards.ts's safeObstacleLength
+    // now gives the side toward the wall a real MIN_OBSTACLE_GAP too (see
+    // its own comment on the Bank Shot bug this same fix addresses), which
+    // caps this lateralOffset/laneHalfWidth combination at 0.13; 0.12 keeps
+    // a small margin under that instead of sitting on the new ceiling.
     obstacles: [
-      { at: 0.04, lateralOffset: 0.16, length: 0.15 },
+      { at: 0.04, lateralOffset: 0.16, length: 0.12 },
       { shape: 'windmill', at: 0.1 },
-      { at: 0.16, lateralOffset: -0.16, length: 0.15 },
+      { at: 0.16, lateralOffset: -0.16, length: 0.12 },
       { shape: 'sand', at: 0.6, radius: 0.15 },
       { shape: 'windmill', at: 0.9, gapFraction: 0.5 },
     ],
   },
   {
-    name: 'The Dogleg', difficulty: 'hard', par: 5, radius: 0.065,
+    name: 'The Dogleg', difficulty: 'hard', par: 5, radius: 0.055,
     segments: [
       { length: 2.7, angleDeg: 0, laneHalfWidth: 0.5 },
       { length: 2.7, angleDeg: 88, laneHalfWidth: 0.48 },
@@ -399,9 +426,16 @@ export const HOLES: Hole[] = [
     // centerline (0.2+0.26=0.46 reaches to the wall at 0.48; the two
     // inner edges at +/-(0.2-0.26)=-0.06 overlap past center) -- no
     // sliver gap down the middle either gate could miss.
+    // The plain wall obstacle's own lateralOffset/length dropped from
+    // 0.3/0.18 -- hazards.ts's safeObstacleLength now gives the side
+    // toward the wall a real MIN_OBSTACLE_GAP too (see its own comment),
+    // which caps this hole's own 0.5 laneHalfWidth at a much tighter 0.07
+    // for the old 0.3 offset. Moved the offset in to 0.2 instead of just
+    // shrinking the wall down to that tiny ceiling -- keeps a real,
+    // visible obstacle (0.15) with genuine clearance on both sides.
     obstacles: [
       { shape: 'sand', at: 0.2, radius: 0.16 },
-      { at: 0.46, lateralOffset: 0.3, length: 0.18 },
+      { at: 0.46, lateralOffset: 0.2, length: 0.15 },
       { shape: 'sand', at: 0.62, radius: 0.14 },
       { shape: 'gate', at: 0.78, lateralOffset: 0.2, length: 0.26, period: 5, dutyCycle: 0.5, phase: 0 },
       { shape: 'gate', at: 0.78, lateralOffset: -0.2, length: 0.26, period: 5, dutyCycle: 0.5, phase: 0.5 },
@@ -422,7 +456,7 @@ export const HOLES: Hole[] = [
     // rather than a new terrain shape, since the existing hills/slope
     // heightfield is a linear strip, not a radial bowl a cup could sit
     // inside of. A bigger cup radius (0.075, up from 0.07) backs that up.
-    name: 'Balancing Act', difficulty: 'hard', par: 5, radius: 0.075,
+    name: 'Balancing Act', difficulty: 'hard', par: 5, radius: 0.065,
     hasWaterHazard: true,
     segments: [
       { length: 1.0, angleDeg: 0, laneHalfWidth: 0.55 },
@@ -441,7 +475,7 @@ export const HOLES: Hole[] = [
     // length/complexity, keeping the existing hills-then-two-bends
     // shape and the "The Finale" name (input.ts's sink-vortex finale
     // effect keys off this exact name, unchanged).
-    name: 'The Finale', difficulty: 'hard', par: 5, radius: 0.06,
+    name: 'The Finale', difficulty: 'hard', par: 5, radius: 0.05,
     segments: [
       { length: 1.1, angleDeg: 0, laneHalfWidth: 0.55 },
       { length: 1.7, angleDeg: 0, laneHalfWidth: 0.55, terrain: 'hills', terrainAmplitude: 0.1 },

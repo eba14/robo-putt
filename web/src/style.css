@@ -168,6 +168,67 @@ canvas {
   transform: scale(0.92);
 }
 
+/* Direct user request: a free, draggable 360-degree aim control in the
+   bottom-left corner (see aimDial.ts) -- replaces "the robot always
+   starts pointed straight at the hole" with a real, undirected choice. */
+#aim-dial {
+  position: absolute;
+  left: 20px;
+  bottom: 20px;
+  width: 84px;
+  height: 84px;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+
+#aim-dial:active {
+  cursor: grabbing;
+}
+
+.aim-dial-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: rgba(18, 24, 18, 0.55);
+  border: 1px solid rgba(240, 240, 235, 0.25);
+}
+
+.aim-dial-center {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin: -3px;
+  border-radius: 999px;
+  background: rgba(240, 240, 235, 0.4);
+}
+
+.aim-dial-handle {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 18px;
+  height: 18px;
+  margin: -9px;
+  border-radius: 999px;
+  background: #ffcf6b;
+  box-shadow: 0 0 6px rgba(255, 207, 107, 0.7);
+  pointer-events: none;
+}
+
+.aim-dial-label {
+  position: absolute;
+  left: 50%;
+  bottom: -18px;
+  transform: translateX(-50%);
+  font: 600 10px system-ui, sans-serif;
+  letter-spacing: 0.06em;
+  color: rgba(240, 240, 235, 0.6);
+  pointer-events: none;
+}
+
 #hud-banner {
   position: absolute;
   left: 50%;

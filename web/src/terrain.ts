@@ -16,7 +16,7 @@
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 
-import { type CleanupHandle, FAIRWAY_TOP_Y, yawQuaternion, addStaticBox } from './geometry';
+import { type CleanupHandle, FAIRWAY_TOP_Y, yawQuaternion, addStaticBoxColliderOnly } from './geometry';
 
 // Doubled from an original 0.035 -- direct user feedback that the hills
 // were barely perceptible ("some hills are invisible... can't see the
@@ -86,23 +86,43 @@ export function bumpHeight(u: number, v: number, amplitude: number = BUMP_AMPLIT
 /** A real uphill-then-downhill -- one single smooth rise and fall along
  * u, not bumpHeight's several smaller oscillating bumps, for a hole
  * segment that should read as "you climb, then you descend," not
- * "rolling terrain." `sin(pi * (u+1)/2)` is 0 at u=-1, peaks at 1 at
- * u=0, back to 0 at u=+1, with zero derivative at BOTH ends -- the same
- * flush-with-a-flat-neighbor requirement bumpHeight's own taper exists
- * for (see its comment on the real seam-discontinuity bug that guards
- * against): this terrain type stays fully compatible with every "the
- * fairway top is flat at every segment's own start/end" assumption
- * elsewhere in this codebase (BALL_SPAWN_Y, sink detection, tee/cup
- * placement) without needing a permanent elevation change anywhere else
- * -- the slope returns to the same base height by the time a neighbor
- * segment begins, same as a hilly segment already does. Same peak
- * amplitude as bumpHeight (BUMP_AMPLITUDE) so the shared vertex-color
- * normalization in buildHillySegment stays valid unchanged. Independent
- * of v (v is unused) -- a real uphill/downhill should feel the same
- * across the whole lane's width, not vary side to side. */
+ * "rolling terrain." 0 at u=-1, peaks at 1 at u=0, back to 0 at u=+1,
+ * with zero derivative at BOTH ends -- the same flush-with-a-flat-
+ * neighbor requirement bumpHeight's own taper exists for (see its
+ * comment on the real seam-discontinuity bug that guards against): this
+ * terrain type stays fully compatible with every "the fairway top is
+ * flat at every segment's own start/end" assumption elsewhere in this
+ * codebase (BALL_SPAWN_Y, sink detection, tee/cup placement) without
+ * needing a permanent elevation change anywhere else -- the slope
+ * returns to the same base height by the time a neighbor segment begins,
+ * same as a hilly segment already does.
+ *
+ * A real, confirmed bug fixed here (found from a screenshot, traced all
+ * the way to the actual math): the comment above USED to claim a plain
+ * `sin(pi*t)` already had "zero derivative at both ends" -- it doesn't.
+ * `d/dt[sin(pi*t)] = pi*cos(pi*t)`, which is `+-pi*amplitude/2` at
+ * t=0/1, not zero -- height reaches exactly 0 right at the segment
+ * boundary, but the SLOPE there is real and non-trivial, not flat. That
+ * showed up as a genuinely tilted last wall sample (terrain.ts's own
+ * buildHillySegment derives each piece's pitch from this exact
+ * function's local slope) meeting a perfectly flat, untilted corner-
+ * bridge wall piece right at the join -- a real kink in the wall's
+ * silhouette, confirmed directly: a short, visibly disconnected-looking
+ * stub at The Chicane's real corner, still present after two earlier,
+ * unrelated fixes to that same corner (a wall-height mismatch, then a
+ * boundary-overlap clip) neither of which touched the actual cause.
+ * `sin(pi*t)^2` fixes it at the source: `d/dt[sin(pi*t)^2] =
+ * pi*sin(2*pi*t)`, which IS exactly zero at t=0, t=0.5, AND t=1 -- flat
+ * at both ends (the actual fix) and flat at the peak too (expected,
+ * unchanged in character: still one clean monotonic rise then fall, same
+ * peak amplitude, just a smoother ease-in/ease-out instead of arriving
+ * at the boundary already moving). Independent of v (v is unused) -- a
+ * real uphill/downhill should feel the same across the whole lane's
+ * width, not vary side to side. */
 export function slopeHeight(u: number, _v: number, amplitude: number = BUMP_AMPLITUDE): number {
   const t = (u + 1) / 2; // remap u in [-1, 1] to [0, 1]
-  return Math.sin(Math.PI * t) * amplitude;
+  const s = Math.sin(Math.PI * t);
+  return s * s * amplitude;
 }
 
 const LENGTH_SEGS = 28; // subdivisions along the segment's length (local x)
@@ -317,7 +337,26 @@ export function buildHillySegment(
   // (tilt first/local, yaw second/world) -- the same tilt-then-yaw
   // composition already established in swing.ts/hazards.ts, not naive
   // Euler axis stacking.
-  const WALL_SAMPLES = 22;
+  // A real, confirmed bug fixed here (found via direct raycast-in-browser
+  // diagnosis, not a guess): the "stub" a user screenshot kept flagging
+  // at The Chicane's real corner was NEVER the corner-bridge/miter piece
+  // -- three separate, earlier fixes aimed at that piece (a wall-height
+  // mismatch, a boundary-overlap clip, a slopeHeight derivative fix) all
+  // left this exact pixel unchanged, confirmed by re-screenshotting after
+  // each one. Raycasting the actual live scene at that screen position
+  // identified the real object: an ORDINARY terrain-wall sample partway
+  // up the slope's own rise (localSize [0.12, 0.3, 0.05], elevated ~3cm
+  // above baseline) -- each of the 22 samples is a separate, disconnected
+  // box, and at a point where the local grade is steepest, a big enough
+  // per-box height jump between neighbors reads as a visibly separated
+  // "block" rather than part of a smooth climb, even with the generous
+  // overlap margin above closing any literal gap between them. More,
+  // smaller samples shrinks the per-box height jump directly (the same
+  // fix this codebase already used once before for the exact same
+  // "visibly stepped, not smooth" symptom -- see this loop's own history
+  // above). 40 (up from 22) nearly halves the per-sample angular/height
+  // delta at any given point on the slope.
+  const WALL_SAMPLES = 40;
   const perp: [number, number] = [-Math.sin(angleRad), Math.cos(angleRad)];
   const forward: [number, number] = [Math.cos(angleRad), Math.sin(angleRad)];
   const sampleHalfLen = halfLength / WALL_SAMPLES;
@@ -337,8 +376,6 @@ export function buildHillySegment(
       const pieceQuat = yawQuat.clone().multiply(tiltQuat);
 
       const localHeight = FAIRWAY_TOP_Y + h0;
-      const wx = center[0] + forward[0] * along + perp[0] * halfWidth * side;
-      const wz = center[1] + forward[1] * along + perp[1] * halfWidth * side;
       // A real, confirmed gap fixed here (found from a screenshot): each
       // piece's own half-length is computed from its UNTILTED position
       // along the wall, but the piece is then rotated by its own local
@@ -354,15 +391,122 @@ export function buildHillySegment(
       // real headroom for that steeper swing; verified directly (a
       // zoomed screenshot of Rolling Hills' actual valley) that the
       // visible crack is gone.
-      handles.push(
-        addStaticBox(
-          world, scene, wallMaterial,
-          [sampleHalfLen * 2.2, wallHeight / 2, 0.025],
+      //
+      // A SECOND real, confirmed bug fixed here, found from a follow-up
+      // screenshot: that same 2.2x margin, applied uniformly, also pushed
+      // the FIRST and LAST sample of every segment past the segment's own
+      // real end (u=-1/+1) -- fine in the middle (a neighboring sample of
+      // the SAME segment is always there to share the overlap with), but
+      // at a real bend next to this segment, that overextension collides
+      // with course.ts's own flat, untilted corner-bridge geometry right
+      // at the join, and the two don't line up -- a short, visibly
+      // disconnected stub sitting low against the tall curved wall,
+      // confirmed directly (a collider dump placed it 0.033m past the
+      // segment's own true boundary at Chicane's real corner). Only the
+      // two boundary-facing samples need clipping -- their OUTER edge
+      // (toward the join) is capped at the segment's real end, while
+      // their INNER edge (toward the next sample in) keeps the full
+      // 2.2x reach that actually closes the valley/crest gap above.
+      let spanStart = along - sampleHalfLen * 2.2;
+      let spanEnd = along + sampleHalfLen * 2.2;
+      if (i === 0) spanStart = Math.max(spanStart, -halfLength);
+      if (i === WALL_SAMPLES - 1) spanEnd = Math.min(spanEnd, halfLength);
+      const alongCenter = (spanStart + spanEnd) / 2;
+      const pieceHalfLen = (spanEnd - spanStart) / 2;
+
+      const wx = center[0] + forward[0] * alongCenter + perp[0] * halfWidth * side;
+      const wz = center[1] + forward[1] * alongCenter + perp[1] * halfWidth * side;
+      // Collider only, no mesh -- see this call's own comment further
+      // down for why the visual is a single smooth ribbon instead of one
+      // mesh per sample.
+      handles.push({
+        body: addStaticBoxColliderOnly(
+          world,
+          [pieceHalfLen, wallHeight / 2, 0.025],
           [wx, localHeight + wallHeight / 2, wz],
           { x: pieceQuat.x, y: pieceQuat.y, z: pieceQuat.z, w: pieceQuat.w }, wallOpts,
         ),
-      );
+        mesh: new THREE.Object3D(),
+      });
     }
+
+    // A real, confirmed bug fixed here (found via direct raycast-in-
+    // browser diagnosis, not a guess, after three earlier attempts aimed
+    // at the wrong object entirely): a user screenshot kept flagging what
+    // looked like a small, disconnected "stub" at a real bend next to a
+    // hills/slope segment. A full height/position dump along the whole
+    // wall run (every sample's actual Y and span) showed PERFECTLY
+    // continuous values, zero gap, zero overlap -- the geometry itself
+    // was already correct. The real cause: this used to render each of
+    // WALL_SAMPLES separate tilted boxes as its own independent mesh --
+    // geometrically flush, but each box's own flat-shaded faces catch
+    // light at a slightly different angle from its neighbors (since each
+    // is independently pitched), so the wall's silhouette reads as
+    // faceted/stepped rather than smooth, most visible exactly where the
+    // local grade changes fastest. Physics doesn't care (the collider
+    // loop above is untouched, still one box per sample) -- only the
+    // VISUAL needed to stop being ~80 separate flat-shaded meshes. A
+    // single ribbon strip -- real vertex positions computed directly from
+    // heightFn at fine resolution, not tilted boxes at all -- has no
+    // per-facet seams to begin with; smooth per-vertex normals (regular
+    // computeVertexNormals, unlike the terrain floor's deliberately-flat
+    // ones -- a near-vertical wall doesn't have the floor's "which facet
+    // faces the sun" problem, so there's no reason to fight real shading
+    // here) make it read as one continuous curved surface.
+    const RIBBON_SAMPLES = 48;
+    const positions: number[] = [];
+    const indices: number[] = [];
+    const halfThickness = 0.025;
+    for (let i = 0; i <= RIBBON_SAMPLES; i++) {
+      const u = (i / RIBBON_SAMPLES) * 2 - 1;
+      const along = u * halfLength;
+      const h0 = heightFn(u, v);
+      const bottomY = FAIRWAY_TOP_Y + h0;
+      const topY = bottomY + wallHeight;
+      const innerLat = halfWidth - halfThickness;
+      const outerLat = halfWidth + halfThickness;
+      const ix = center[0] + forward[0] * along + perp[0] * innerLat * side;
+      const iz = center[1] + forward[1] * along + perp[1] * innerLat * side;
+      const ox = center[0] + forward[0] * along + perp[0] * outerLat * side;
+      const oz = center[1] + forward[1] * along + perp[1] * outerLat * side;
+      // Four vertices per sample: outer-bottom, outer-top, inner-top,
+      // inner-bottom -- an outer face plus a top cap, the two faces an
+      // outside/overhead golf camera actually sees.
+      positions.push(ox, bottomY, oz); // 4*i + 0
+      positions.push(ox, topY, oz); // 4*i + 1
+      positions.push(ix, topY, iz); // 4*i + 2
+      positions.push(ix, bottomY, iz); // 4*i + 3
+      if (i < RIBBON_SAMPLES) {
+        const a = 4 * i, b = 4 * (i + 1);
+        indices.push(a + 0, b + 0, a + 1, a + 1, b + 0, b + 1); // outer face
+        indices.push(a + 1, b + 1, a + 2, a + 2, b + 1, b + 2); // top cap
+      }
+    }
+    const ribbonGeometry = new THREE.BufferGeometry();
+    ribbonGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+    ribbonGeometry.setIndex(indices);
+    ribbonGeometry.computeVertexNormals();
+    // A real, confirmed bug fixed here: winding flipped by `side` (the
+    // same trick that's correct for course.ts's simple box-position
+    // mirroring) does NOT also keep a hand-built strip's own normals
+    // consistently outward/upward once side ALSO mirrors every vertex's
+    // own lateral coordinate -- confirmed directly from a screenshot: one
+    // side rendered as a thin, near-invisible sliver (its top cap facing
+    // down instead of up, backface-culled from every normal camera
+    // angle). DoubleSide sidesteps hand-verifying the mirrored winding
+    // per side at all -- the exact same pragmatic call this file's own
+    // terrain-floor mesh and course.ts's corner-patch/ramp meshes already
+    // make for hand-built geometry whose winding isn't worth proving
+    // correct by hand. A clone, not the shared module-level material
+    // itself, so ordinary flat-segment walls (which reuse this same
+    // material instance) don't silently become DoubleSide too.
+    const ribbonMaterial = (wallMaterial as THREE.MeshStandardMaterial).clone();
+    ribbonMaterial.side = THREE.DoubleSide;
+    const ribbonMesh = new THREE.Mesh(ribbonGeometry, ribbonMaterial);
+    ribbonMesh.castShadow = true;
+    ribbonMesh.receiveShadow = true;
+    scene.add(ribbonMesh);
+    handles.push({ mesh: ribbonMesh });
   }
 
   return handles;

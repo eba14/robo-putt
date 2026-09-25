@@ -9,13 +9,14 @@ import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import type { URDFRobot } from 'urdf-loader';
 
-import { type Hole, type BuiltHole, HOLES, STAGE_TEE_XY, BALL_SPAWN_Y, buildHole, teardownHole } from './course';
+import { type Hole, type BuiltHole, HOLES, STAGE_TEE_XY, BALL_SPAWN_Y, buildHole, teardownHole, defaultAimAngle } from './course';
 import {
   type Ball, ballSpeed, isSunk, powerToDistance, powerToSpeed, powerColor, sinkBall, spawnSinkVortex, applySandEffect,
 } from './ball';
 import { SwingController, positionStance, computeStanceTransform } from './swing';
 import { HudPanel } from './hud';
 import { AimVisuals } from './aimline';
+import { AimDial } from './aimDial';
 import {
   type ScoreData, loadScores, saveScores, updateHoleIfBetter, relativeParLabel, scoringTerm, scoringColor,
 } from './scores';
@@ -179,6 +180,7 @@ export class RoundController {
   private swing: SwingController;
   private hud: HudPanel;
   private aimVisuals: AimVisuals;
+  private aimDial: AimDial;
   private audio: AudioManager;
 
   private holeIndex = 0;
@@ -235,6 +237,7 @@ export class RoundController {
     swing: SwingController,
     hud: HudPanel,
     aimVisuals: AimVisuals,
+    aimDial: AimDial,
     audio: AudioManager,
     onHoleReady?: (hole: Hole, built: BuiltHole) => void,
   ) {
@@ -245,6 +248,8 @@ export class RoundController {
     this.swing = swing;
     this.hud = hud;
     this.aimVisuals = aimVisuals;
+    this.aimDial = aimDial;
+    this.aimDial.onChange = (value) => { this.aimOffset = value; };
     this.audio = audio;
     this.onHoleReady = onHoleReady;
     this.scoreData = loadScores();
@@ -253,13 +258,11 @@ export class RoundController {
     this.hole = HOLES[this.holeIndex];
     this.built = buildHole(world, scene, this.hole, STAGE_TEE_XY);
     this.ballXY = [...STAGE_TEE_XY];
-    // Matches main.ts's own default-facing calculation (toward the hole)
-    // so this doesn't disagree with wherever the robot is actually
-    // visually posed on the very first frame.
-    this.facingAngle = Math.atan2(
-      this.built.holeXY[1] - this.ballXY[1],
-      this.built.holeXY[0] - this.ballXY[0],
-    );
+    // Matches main.ts's own default-facing calculation (the tee segment's
+    // own heading, NOT the cup direction -- see defaultAimAngle's own
+    // comment) so this doesn't disagree with wherever the robot is
+    // actually visually posed on the very first frame.
+    this.facingAngle = defaultAimAngle(this.hole);
     this.onHoleReady?.(this.hole, this.built);
 
     // M7: the round's timer/input don't start until the player confirms
@@ -389,15 +392,30 @@ export class RoundController {
 
   private enterAim() {
     this.phase = 'aim';
-    this.aimOffset = 0;
-    this.hud.setPrompt('AIM -- Left/Right to adjust, Enter/Space to confirm');
+    // aimOffset is measured relative to baseAngle (the straight line to
+    // the cup) -- defaulting it to 0 used to mean "start pointed exactly
+    // at the hole," a free giveaway of the correct direction on every
+    // bent hole. Direct user request: default to the tee's own neutral
+    // heading instead (see defaultAimAngle), so aimOffset starts at
+    // whatever that angle actually is relative to the true cup line, not
+    // zero -- the player has to actually aim, same as this.facingAngle's
+    // own constructor-time default already does for the very first hole.
+    const baseAngle = Math.atan2(
+      this.built.holeXY[1] - this.ballXY[1],
+      this.built.holeXY[0] - this.ballXY[0],
+    );
+    this.aimOffset = wrapAngle(defaultAimAngle(this.hole) - baseAngle);
+    this.hud.setPrompt('AIM -- Left/Right or drag the dial, Enter/Space to confirm');
     this.hud.clearPower();
+    this.aimDial.setValue(this.aimOffset);
+    this.aimDial.show();
   }
 
   private updateAim(dt: number) {
     if (isHeld('ArrowLeft')) this.aimOffset += AIM_RATE * dt;
     if (isHeld('ArrowRight')) this.aimOffset -= AIM_RATE * dt;
     this.aimOffset = wrapAngle(this.aimOffset); // wrapped, not clamped -- full 360 degrees, same as game.py
+    this.aimDial.setValue(this.aimOffset); // keeps the dial's own handle in sync with arrow-key adjustment
 
     const baseAngle = Math.atan2(
       this.built.holeXY[1] - this.ballXY[1],
@@ -434,6 +452,7 @@ export class RoundController {
     this.power = 0.01;
     this.powerHeldTime = 0;
     this.hud.setPrompt('POWER -- Up/Down to adjust, Enter/Space to putt');
+    this.aimDial.hide();
   }
 
   private updatePower(dt: number) {
