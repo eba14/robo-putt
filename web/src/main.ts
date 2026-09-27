@@ -427,6 +427,10 @@ const round = new RoundController(world, scene, robot, ball, swing, hud, aimVisu
   controls.update();
 });
 
+(window as unknown as { __debugScene: THREE.Scene; __debugCamera: THREE.Camera; __debugTHREE: typeof THREE }).__debugScene = scene;
+(window as unknown as { __debugScene: THREE.Scene; __debugCamera: THREE.Camera; __debugTHREE: typeof THREE }).__debugCamera = camera;
+(window as unknown as { __debugScene: THREE.Scene; __debugCamera: THREE.Camera; __debugTHREE: typeof THREE }).__debugTHREE = THREE;
+
 // --- resize + render loop --------------------------------------------
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;

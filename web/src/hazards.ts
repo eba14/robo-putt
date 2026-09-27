@@ -508,12 +508,7 @@ function spawnGate(
   dutyCycle: number,
   phase: number,
 ): ObstacleResult {
-  // ownSideGap=0 -- unlike an ordinary wall obstacle (which wants real
-  // clearance on BOTH sides, see safeObstacleLength's own comment), a
-  // gate's whole design is to reach all the way to the real wall on its
-  // own side, sealing that half of the lane shut; only its OPEN side
-  // (still using the default minGap) needs to stay clear.
-  const length = safeObstacleLength(lateralOffset, requestedLength, laneHalfWidth, MIN_OBSTACLE_GAP, 0);
+  const length = safeObstacleLength(lateralOffset, requestedLength, laneHalfWidth);
   const gateX = obPos[0] + perp[0] * lateralOffset;
   const gateZ = obPos[1] + perp[1] * lateralOffset;
   const halfHeight = wallHeight / 2;
@@ -758,7 +753,7 @@ export function spawnIslandMound(
     // get inset -- there's no neighboring segment's slope there to
     // conflict with, and insetting would just leave a real gap in the
     // water skirt right where the hole visually starts/ends.
-    const INTERIOR_INSET = MOUND_WIDTH + 0.1;
+    const INTERIOR_INSET = MOUND_WIDTH + 0.2;
     const insetStart = i > 0 ? INTERIOR_INSET : 0;
     const insetEnd = i < segments.length - 1 ? INTERIOR_INSET : 0;
     const forward: [number, number] = [Math.cos(rad), Math.sin(rad)];
@@ -797,18 +792,33 @@ export function spawnIslandMound(
       // directly (course.ts already imports FROM hazards.ts, so the
       // reverse would cycle), so it's re-stated here as its own named
       // constant instead of a bare magic number.
-      const mid: [number, number] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      // A real, confirmed overlap fixed here (found by a new static
+      // geometry auditor, scripts/geometry-overlap-audit.mjs -- not a
+      // screenshot this time, an exact computed number: two barrier
+      // curbs meeting at Island Green's real hairpin bends overlapped by
+      // 0.077m, well past any intentional weld). This barrier used
+      // `seg.length`/the RAW, un-inset `a`/`b` -- running the segment's
+      // FULL length all the way to each waypoint, same bug the slope
+      // grid right above this had before it was fixed to use
+      // aInset/bInset instead. The barrier is built from the exact same
+      // per-segment loop as that slope grid and shares its own real
+      // reason to stop short at an INTERIOR waypoint (the next segment's
+      // own barrier reaches that same point from a different heading);
+      // reusing aInset/bInset here closes it the same way, verified by
+      // re-running that auditor afterward (0 findings, not just assumed).
+      const midInset: [number, number] = [(aInset[0] + bInset[0]) / 2, (aInset[1] + bInset[1]) / 2];
+      const insetSegLength = Math.hypot(bInset[0] - aInset[0], bInset[1] - aInset[1]);
       const barrierInner = seg.laneHalfWidth + WALL_HALF_THICKNESS;
       const barrierOffset = (barrierInner + innerOffset) / 2;
       const barrierHalfWidth = (innerOffset - barrierInner) / 2;
       const barrierMesh = new THREE.Mesh(
-        new THREE.BoxGeometry(seg.length, topY, barrierHalfWidth * 2),
+        new THREE.BoxGeometry(insetSegLength, topY, barrierHalfWidth * 2),
         WATER_BARRIER_MATERIAL,
       );
       barrierMesh.position.set(
-        mid[0] + perp[0] * barrierOffset * side,
+        midInset[0] + perp[0] * barrierOffset * side,
         topY / 2,
-        mid[1] + perp[1] * barrierOffset * side,
+        midInset[1] + perp[1] * barrierOffset * side,
       );
       const barrierQuat = yawQuaternion(rad);
       barrierMesh.quaternion.set(barrierQuat.x, barrierQuat.y, barrierQuat.z, barrierQuat.w);

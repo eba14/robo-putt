@@ -576,16 +576,46 @@ export function buildHole(
         // with one smooth strip), this lone box's own sharp face-to-face
         // edges read as a stray "+"/cross shape against its now-smooth
         // neighbor, confirmed directly from a follow-up screenshot at
-        // this exact corner. Same fix, same reasoning: a thin ribbon (an
-        // outer face + a top cap, real vertex positions, no boxy side/end
-        // caps) instead of a solid block -- the collider stays a real box
-        // (physics doesn't care), only the visual changes.
+        // this exact corner.
+        //
+        // A SECOND real, confirmed bug fixed here (found from a LATER
+        // screenshot, on Bank Shot -- a hole with NO hills/slope segment
+        // anywhere near it): the ribbon fix above only ever needed to run
+        // next to a smooth terrain wall, but it was applied unconditionally
+        // to every bridge, including ordinary flat-to-flat bends with no
+        // smooth neighbor to match at all. A ribbon (outer face + top cap
+        // + two end caps -- deliberately no inner face, no bottom face,
+        // since the ball/camera only ever approach a wall from its lane
+        // side) is inherently more fragile than a solid box: it's only
+        // guaranteed opaque from the angles its hand-picked faces actually
+        // cover, and a top-down-ish camera looking slightly past the top
+        // cap's own edge can see clean through to the fairway behind it --
+        // confirmed directly by raycasting the exact circled pixels on
+        // Bank Shot's real 30deg bend and finding the ribbon mesh really
+        // is there, just not covering every angle a solid box would have.
+        // Solid boxes are the oldest, most exercised pattern in this
+        // whole codebase (addStaticBox, used everywhere else) for exactly
+        // this reason -- guaranteed opaque from every angle, no hand-
+        // picked face list to get wrong. Now used for the ordinary case
+        // (no smooth neighbor to match), with the ribbon reserved for the
+        // one case it was actually built for.
         const bridgeSegment = (a: [number, number], b: [number, number]) => {
           const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
           if (len < 0.005) return;
           const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
           const mid: [number, number] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
           const halfLen = len / 2 + WALL_THICKNESS;
+
+          if (!neighborIsSloped) {
+            handles.push(
+              addStaticBox(
+                world, scene, WALL_MATERIAL, [halfLen, bridgeHeight / 2, WALL_THICKNESS],
+                [mid[0], bridgeHeight / 2, mid[1]], yawQuaternion(ang), wallOpts,
+              ),
+            );
+            return;
+          }
+
           const body = addStaticBoxColliderOnly(
             world, [halfLen, bridgeHeight / 2, WALL_THICKNESS],
             [mid[0], bridgeHeight / 2, mid[1]], yawQuaternion(ang), wallOpts,
