@@ -865,6 +865,25 @@ export function spawnIslandMound(
     const outerMinX = midX - coverage, outerMaxX = midX + coverage;
     const outerMinZ = midZ - coverage, outerMaxZ = midZ + coverage;
 
+    // A real, confirmed bug fixed here: at MOUND_BASE_Y (0.0015) with
+    // amplitudeScale=2, the wave shader's own troughs (up to ~0.002 below
+    // the surface -- see spawnBeamWater's WATER_Y comment, which already
+    // worked out this exact margin for the identical shader) swing the
+    // water's real vertex height momentarily NEGATIVE, back below the
+    // opaque ground plane at y=0 -- letting it show through as scattered
+    // green patches out across the open water, wherever the wave troughs
+    // happen to land, not just at the mound's own edge (confirmed
+    // directly: "green spots on blue water," reported again after the
+    // curb-width fix above, which only closed a DIFFERENT, edge-localized
+    // gap and never touched this). Fixed the same way spawnBeamWater
+    // already fixed it there: sit the water at FAIRWAY_TOP_Y (0.003, not
+    // MOUND_BASE_Y) with amplitude cut to 1, leaving a comfortable
+    // 0.003-0.001=0.002 margin above the ground instead of a razor-thin
+    // (and here, actually negative) one. Left MOUND_BASE_Y itself
+    // untouched -- it's still the mound slope's own real bottom edge
+    // (see its own comment), unrelated to this water plane's Y once split
+    // out.
+    const ISLAND_WATER_Y = FAIRWAY_TOP_Y;
     function waterPanel(x0: number, x1: number, z0: number, z1: number) {
       const w = x1 - x0;
       const d = z1 - z0;
@@ -872,9 +891,9 @@ export function spawnIslandMound(
       const segsX = Math.max(2, Math.round(w * 6));
       const segsZ = Math.max(2, Math.round(d * 6));
       const geometry = new THREE.PlaneGeometry(w, d, segsX, segsZ);
-      const mesh = new THREE.Mesh(geometry, makeWaterMaterial(2));
+      const mesh = new THREE.Mesh(geometry, makeWaterMaterial(1));
       mesh.rotation.x = -Math.PI / 2;
-      mesh.position.set((x0 + x1) / 2, MOUND_BASE_Y, (z0 + z1) / 2);
+      mesh.position.set((x0 + x1) / 2, ISLAND_WATER_Y, (z0 + z1) / 2);
       scene.add(mesh);
       handles.push({ mesh });
     }
