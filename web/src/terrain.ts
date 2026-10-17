@@ -75,23 +75,20 @@ const RAW_SUM_AMPLITUDE = 0.5 + 0.3 + 0.35;
  * "rolling hills" reads as unambiguous raised terrain from any angle. */
 export function bumpHeight(u: number, v: number, amplitude: number = BUMP_AMPLITUDE): number {
   const taper = (1 - u * u) ** 2;
-  // A real, confirmed visual mismatch tuned down here (found from a user
-  // screenshot circling Rolling Hills' own wall ridge, both sides): the
-  // wall samples this SAME function at a fixed v=+/-0.85 (see
-  // buildHillySegment's wall loop) while the floor's own bumps read
-  // centered near v=0 -- and this mixed term's `v*0.7` coefficient put
-  // the wall's own ridge wave a real ~78 degrees out of phase from the
-  // floor's own bump pattern at that v, so the wall's crests/troughs
-  // landed at visibly different points along the lane than the floor
-  // bumps directly beneath them, reading as though the wall were doing
-  // its own independent wavy thing instead of following the terrain it
-  // borders. Not a bug -- both the floor and wall math were exactly
-  // correct for what they each computed -- but a real tuning mismatch
-  // between them. Cut 0.7 -> 0.25 (phase shift at the wall's real v=0.85
-  // now ~28 degrees, not ~78) so the wall's ridge tracks much closer to
-  // the floor's own bump timing, while still keeping real (just gentler)
-  // v-variation -- a flat wall with zero v-term would read as not
-  // following the terrain's width-wise shape at all.
+  // A visual mismatch tuned down here (found from a user screenshot
+  // circling Rolling Hills' own wall ridge, both sides): buildHillySegment's
+  // wall loop used to sample this function at an approximate v=+/-0.85
+  // instead of the real edge v=+/-1, and this mixed term's `v*0.7`
+  // coefficient put the wall's own ridge wave visibly out of phase from
+  // the floor's own bump pattern. That approximate-v sampling was itself
+  // a real, separate, later-discovered bug (the wall's height never
+  // actually matched the floor's true edge height at all, a visible gap
+  // the full length of the segment -- fixed directly in
+  // buildHillySegment by sampling the real edge, v=side, instead) --
+  // this tuning predates that fix and is no longer load-bearing for
+  // phase-matching now that wall and floor-edge share the exact same v
+  // by construction, but 0.25 still reads as a pleasant, gentle
+  // width-wise variation on its own, so it's left as is.
   const rawSum =
     Math.sin(u * 3.1 + 0.6) * 0.5 +
     Math.sin(v * 4.2 - 0.4) * 0.3 +
@@ -380,7 +377,25 @@ export function buildHillySegment(
   const yawQuat = new THREE.Quaternion(rotation.x, rotation.y, rotation.z, rotation.w);
   const SLOPE_EPS = 0.015;
   for (const side of [1, -1] as const) {
-    const v = side > 0 ? 0.85 : -0.85;
+    // A real, confirmed bug found from a user screenshot (a visible dark
+    // strip of rough ground running the ENTIRE length between the green
+    // floor and the wall on a hilly segment, not just at one spot): this
+    // sampled the terrain at v=+/-0.85, not the true edge v=+/-1 the
+    // floor mesh itself actually uses there (see its own `v = (col /
+    // WIDTH_SEGS) * 2 - 1` loop above, which does reach exactly +/-1).
+    // bumpHeight's own taper is `(1 - u*u)**2` -- a function of u (along
+    // the lane) ONLY, with no v-based (across-lane) taper at all -- so
+    // there was no reason to expect the height at v=0.85 to be close to
+    // the height at the real edge v=1; the v-dependent terms inside
+    // bumpHeight (real sine waves in v) made them genuinely different
+    // most of the time, and the wall (built at that wrong height) never
+    // actually met the floor's own true edge height. The collider's
+    // lateral POSITION already correctly uses the true halfWidth (`side`
+    // itself, +/-1) a few lines down -- sampling height at that same
+    // true edge (v = side, not an arbitrary 0.85 approximation) is the
+    // only value that can ever exactly match what the floor mesh itself
+    // computes there, by construction, not by tuning.
+    const v = side;
     for (let i = 0; i < WALL_SAMPLES; i++) {
       const u = ((i + 0.5) / WALL_SAMPLES) * 2 - 1;
       const along = u * halfLength;

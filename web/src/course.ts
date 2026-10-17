@@ -294,16 +294,6 @@ export function buildHole(
     return solution.map((path) => ClipperLib.JS.Lighten(path, 0.002 * CLIPPER_SCALE));
   };
 
-  // Do two simple closed paths already share real area, or only touch
-  // (or miss entirely)? Used below to skip building a corner bridge on
-  // whichever side of a bend doesn't need one at all -- confirmed in an
-  // isolated spike (before this was wired in here) that a bend's inner/
-  // pinching side usually already has real overlap between the two
-  // segments' own un-extended rails with no bridge required, across
-  // every real bend angle in this game's roster (30, 88, 100 degrees);
-  // only the outer/convex side reliably needs one.
-  const pathsAlreadyOverlap = (a: ClipperLib.Path, b: ClipperLib.Path): boolean => unionPaths([a, b]).length === 1;
-
   // Triangulates every simple path (no holes -- this file's geometry
   // never actually encloses one, since no hole's own layout loops back
   // on itself) via THREE's own earcut-based triangulateShape -- already
@@ -500,18 +490,6 @@ export function buildHole(
     }
   }
 
-  // The lane-edge line for one segment, pushed sideways by `side *
-  // laneHalfWidth` -- the line a wall rail for that side actually runs
-  // along, before it's thickened into a rail.
-  const shiftedSegLine = (segIndex: number, side: number): [[number, number], [number, number]] => {
-    const seg = hole.segments[segIndex];
-    const rad = THREE.MathUtils.degToRad(seg.angleDeg);
-    const px = -Math.sin(rad), pz = Math.cos(rad);
-    const off = seg.laneHalfWidth * side;
-    const a = waypoints[segIndex], b = waypoints[segIndex + 1];
-    return [[a[0] + px * off, a[1] + pz * off], [b[0] + px * off, b[1] + pz * off]];
-  };
-
   // Bridge pieces that close each interior bend's floor AND wall seam --
   // see this file's top-of-file comment on why Clipper's own offset
   // replaces the hand-derived reach formulas that used to live here.
@@ -535,116 +513,79 @@ export function buildHole(
     const prevRad = THREE.MathUtils.degToRad(prevSeg.angleDeg);
     const nextRad = THREE.MathUtils.degToRad(nextSeg.angleDeg);
 
-    // FLOOR: offset a short, centered 3-point path through this corner
-    // (backPt -> wp -> fwdPt, both legs along each segment's own real
-    // direction) by the LARGER of the two segments' own half-widths --
-    // never the smaller (confirmed in the spike: using the smaller width
-    // left a real, visible gap exactly at the wider segment's own edge,
-    // just past the corner). A real, confirmed finding from getting this
-    // wrong twice tonight: the offset distance (the lane's own
-    // half-width, easily 0.4-0.5m) must stay comfortably SMALLER than
-    // each leg's own length, or Clipper's miter join folds the output
-    // back on itself into a genuinely self-crossing shape (watched this
-    // directly: a first short-stretch attempt produced a 15-point path
-    // that zigzags back and forth near the corner) -- which, even after
-    // the union's own NonZero-fill cleanup, still triangulates into
-    // sliver geometry and reads as real lateral-kick anomalies on the
-    // trajectory audit, far from any wall (confirming it's the floor's
-    // own degenerate shape, not a wall issue). The fix is a properly
-    // proportioned stretch (comfortably longer than the offset width, not
-    // a small fixed margin) -- gives Clipper a clean, non-self-crossing
-    // path to offset, and (confirmed via the same audit) causes no
-    // physics issue even though the resulting overlap with each
-    // segment's own rect is sizeable: unlike a thin wall rail, two
-    // overlapping full-width floor rectangles merge into one simple,
-    // chunky region with no thin slivers to begin with.
-    const cornerFloorWidth = Math.max(prevSeg.laneHalfWidth, nextSeg.laneHalfWidth);
-    const floorStretch = Math.max(0.3, cornerFloorWidth * 2.5);
-    const floorBack: [number, number] = [wp[0] - Math.cos(prevRad) * floorStretch, wp[1] - Math.sin(prevRad) * floorStretch];
-    const floorFwd: [number, number] = [wp[0] + Math.cos(nextRad) * floorStretch, wp[1] + Math.sin(nextRad) * floorStretch];
-    for (const path of offsetOpenPath([floorBack, wp, floorFwd], cornerFloorWidth, ClipperLib.JoinType.jtMiter)) {
-      flatFairwayPaths.push(path);
-    }
-
-    if (prevSeg.walls === false || nextSeg.walls === false) continue;
-
-    // WALLS: each side (+1/-1, i.e. left/right of travel direction) of
-    // the bend is checked and bridged independently -- build each
-    // segment's own un-extended thin rail at that side's real lane-edge
-    // offset, check whether the two rails already share real area on
-    // their own (skip the bridge entirely if so -- confirmed in the
-    // spike, consistently across every real bend angle in this roster,
-    // that the inner/pinching side usually already connects on its own
-    // and only the outer/convex side reliably needs a bridge; checking
-    // both sides empirically instead of assuming that pattern always
-    // holds costs one cheap union and is simply more defensible), and if
-    // not, build a small, precisely-anchored bridge piece. Unlike the
-    // floor above, the wall rail's own offset from centerline (the full
-    // lane half-width) is comfortably LARGER than its thickness
-    // (WALL_THICKNESS, about 20x smaller), so a short, fixed stretch
-    // margin is enough here -- no self-crossing risk the floor's own
-    // much-closer-to-scale offset/thickness ratio has.
-    const BRIDGE_STRETCH = 0.1;
+    // FLOOR and WALL corner fill, from the SAME exact per-side geometry
+    // -- p1 (this segment's own true corner on this side), p2 (the next
+    // segment's own true corner on this side), and miter (the real
+    // line-line intersection of the two segments' own edge lines at the
+    // lane's own true half-width -- not an approximation). Only the
+    // convex/outer side of a bend (miter parameter t1 > 0, i.e. the
+    // intersection is genuinely ahead of both segments, not behind them)
+    // ever needs a bridge at all -- the concave/inner side's own
+    // full-width, un-extended rects/rails already cross and cover it
+    // (confirmed early this session, true for any bend angle, since each
+    // one's own centerline/edge-line passes exactly through wp).
+    //
+    // A real, confirmed bug found here, the reason this now computes ONE
+    // shared miter instead of two separate ones: an earlier version gave
+    // the wall its own, DIFFERENT bridge (a short Clipper-offset
+    // "connect the two rail ends" construction, reaching only a small,
+    // fixed BRIDGE_STRETCH past each rail) while the floor (fixed just
+    // before this) reached the real, exact geometric miter point. For a
+    // gentle bend those two happen to stay close together, but for a
+    // sharp one with differing widths (Island Green's real 100-degree
+    // corner) the TRUE miter point sits well past where the wall's own
+    // short connector ever reached -- so the floor, now correctly
+    // filling the real wedge, visibly outran the wall. There is no
+    // "right" amount of stretch that fixes this for every angle, because
+    // the wall's bridge was never computing the same point the floor
+    // was. Fixed by making them the same computation: the wall's own
+    // bridge is now just [p1, miter, p2] thickened by WALL_THICKNESS,
+    // not a separately-stretched approximation -- floor and wall can't
+    // disagree about where the corner is if they're built from the
+    // exact same corner.
+    const prevPerp: [number, number] = [-Math.sin(prevRad), Math.cos(prevRad)];
+    const nextPerp: [number, number] = [-Math.sin(nextRad), Math.cos(nextRad)];
+    const prevForward: [number, number] = [Math.cos(prevRad), Math.sin(prevRad)];
+    const nextForward: [number, number] = [Math.cos(nextRad), Math.sin(nextRad)];
+    const hasWallsBothSides = prevSeg.walls !== false && nextSeg.walls !== false;
     for (const side of [1, -1] as const) {
-      // A real, confirmed bug found here by tracing one bridge's own
-      // raw input coordinates back through every intermediate value: a
-      // DOUBLE multiplication by laneHalfWidth. shiftedSegLine already
-      // multiplies its own `side` argument by seg.laneHalfWidth
-      // internally (see its own comment/body just above) -- it expects
-      // the bare +/-1 side value, not a pre-multiplied offset. These two
-      // calls were passing `laneHalfWidth * side` anyway, squaring the
-      // width into the actual offset (0.5 laneHalfWidth became an
-      // offset of 0.25, not 0.5) -- which shifted this bridge's whole
-      // anchor line to the wrong place relative to the real rail it was
-      // supposed to connect to, producing the same genuinely thin,
-      // sliver-triangle-prone geometry chased for a while as a
-      // triangulation/Clipper-tuning problem before the actual numbers
-      // were traced by hand and the double-multiply became obvious.
-      const prevShift = shiftedSegLine(i - 1, side);
-      const nextShift = shiftedSegLine(i, side);
-      const prevRail = wallPath(prevShift[0], prevShift[1], prevRad, 0, 0, 0, WALL_THICKNESS);
-      const nextRail = wallPath(nextShift[0], nextShift[1], nextRad, 0, 0, 0, WALL_THICKNESS);
-      if (pathsAlreadyOverlap(prevRail, nextRail)) continue;
-      // The bridge polyline must include a real STRETCH of each rail's
-      // own true direction (not just its bare endpoint) before Clipper
-      // offsets it -- confirmed directly in the spike: offsetting a path
-      // built from just the two rails' endpoints only TOUCHES each
-      // rail's own boundary, not a real overlapping area, and came back
-      // as its own disjoint polygon (the exact "floating plank" bug this
-      // whole rewrite exists to remove) -- the same "touch isn't
-      // overlap" lesson this file has hit before, just resurfacing here
-      // because Clipper fixes the miter TRIG, not this separate
-      // requirement.
-      // A real, confirmed bug found here by dumping this exact path's own
-      // raw points for Bank Shot's real corner: an earlier version routed
-      // this bridge THROUGH wp (the centerline waypoint), copying the
-      // floor bridge's own construction -- but wp sits a full lane
-      // half-width (0.4-0.5m) away from this thin wall rail, so
-      // including it created a sharp, nonsensical zigzag/spike right at
-      // the join (prevShift[1] on the rail -> wp on the centerline ->
-      // nextShift[0] back out on the rail), not a clean corner. Clipper's
-      // own NonZero union still happily resolved that into SOME valid,
-      // non-self-intersecting final shape, which is exactly why this
-      // slipped past the spike's own (too shallow) verification -- but
-      // the shape it resolved into was full of thin sliver triangles
-      // right at the corner, which the trajectory audit caught as real
-      // lateral-kick anomalies on Bank Shot. Fixed by connecting the two
-      // rails directly (prevShift[1] -> nextShift[0]), letting Clipper's
-      // own miter join compute the corner from the rail geometry itself,
-      // never routing through a point nowhere near the rail.
-      const prevDir = Math.atan2(prevShift[1][1] - prevShift[0][1], prevShift[1][0] - prevShift[0][0]);
-      const nextDir = Math.atan2(nextShift[1][1] - nextShift[0][1], nextShift[1][0] - nextShift[0][0]);
-      const prevBack: [number, number] = [prevShift[1][0] - Math.cos(prevDir) * BRIDGE_STRETCH, prevShift[1][1] - Math.sin(prevDir) * BRIDGE_STRETCH];
-      const nextFwd: [number, number] = [nextShift[0][0] + Math.cos(nextDir) * BRIDGE_STRETCH, nextShift[0][1] + Math.sin(nextDir) * BRIDGE_STRETCH];
-      const bridgePath: [number, number][] = [prevBack, prevShift[1], nextShift[0], nextFwd];
-      for (const path of offsetOpenPath(bridgePath, WALL_THICKNESS, ClipperLib.JoinType.jtMiter)) {
-        flatWallPaths.push(path);
+      const p1: [number, number] = [wp[0] + prevPerp[0] * prevSeg.laneHalfWidth * side, wp[1] + prevPerp[1] * prevSeg.laneHalfWidth * side];
+      const p2: [number, number] = [wp[0] + nextPerp[0] * nextSeg.laneHalfWidth * side, wp[1] + nextPerp[1] * nextSeg.laneHalfWidth * side];
+      const d = prevForward[0] * nextForward[1] - prevForward[1] * nextForward[0];
+      if (Math.abs(d) < 1e-4) continue; // parallel -- no wedge to fill
+      const t1 = ((p2[0] - p1[0]) * nextForward[1] - (p2[1] - p1[1]) * nextForward[0]) / d;
+      if (t1 <= 1e-4) continue; // inner/concave side -- the segments' own full rects/rails already cover it
+      const miter: [number, number] = [p1[0] + prevForward[0] * t1, p1[1] + prevForward[1] * t1];
+      if (Math.hypot(miter[0] - wp[0], miter[1] - wp[1]) > 2.5) continue; // same runaway-spike cap the old trig used
+
+      flatFairwayPaths.push(toClipperPath([wp, p1, miter, p2]));
+
+      if (hasWallsBothSides) {
+        for (const path of offsetOpenPath([p1, miter, p2], WALL_THICKNESS, ClipperLib.JoinType.jtMiter)) {
+          flatWallPaths.push(path);
+        }
       }
     }
   }
 
-  if (flatFairwayPaths.length > 0) addPolygonFloor(unionPaths(flatFairwayPaths));
-  if (flatWallPaths.length > 0) addPolygonWall(unionPaths(flatWallPaths), WALL_HEIGHT);
+  const finalFloorPaths = flatFairwayPaths.length > 0 ? unionPaths(flatFairwayPaths) : [];
+  const finalWallPaths = flatWallPaths.length > 0 ? unionPaths(flatWallPaths) : [];
+  addPolygonFloor(finalFloorPaths);
+  addPolygonWall(finalWallPaths, WALL_HEIGHT);
+  // Opt-in debug export (scripts/geometry-gap-audit.mjs) -- exposes the
+  // exact 2D floor/wall polygons this hole just built, in world meters,
+  // so an external script can check the two actually stay flush with
+  // each other (no rough-ground gap, no floor visible past the wall)
+  // using Clipper's own difference operation directly against this
+  // file's real output, instead of eyeballing screenshots hole by hole.
+  if ((globalThis as unknown as { DEBUG_EXPORT_GEOMETRY?: boolean }).DEBUG_EXPORT_GEOMETRY) {
+    const g = globalThis as unknown as { __courseDebugGeometry?: Record<string, unknown> };
+    g.__courseDebugGeometry ??= {};
+    g.__courseDebugGeometry[hole.name] = {
+      floor: finalFloorPaths.map(fromClipperPath),
+      wall: finalWallPaths.map(fromClipperPath),
+    };
+  }
 
   // --- corner infill at every interior waypoint --------------------------
   // Two consecutive segments meeting at an angle leave a wedge-shaped gap
