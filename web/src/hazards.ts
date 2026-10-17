@@ -100,7 +100,12 @@ const RAMP_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.RAMP_STONE
 const WINDMILL_POST_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WINDMILL_POST_GRAY, roughness: 0.5, metalness: 0.4 });
 const WINDMILL_BLADE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WINDMILL_BLADE_RED, roughness: 0.6 });
 const SHORE_ROCK_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.SHORE_ROCK, roughness: 0.9 });
-const WALL_OBSTACLE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WOOD_RAIL, roughness: 0.8 });
+// BANK_WALL_TERRACOTTA, not WOOD_RAIL -- see that constant's own comment
+// for why: this free-standing, mid-fairway "bank off me" obstacle used to
+// share the perimeter barrier's exact color, which is what actually read
+// as a disconnected/broken wall segment across many rounds of otherwise-
+// correct perimeter geometry fixes.
+const WALL_OBSTACLE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.BANK_WALL_TERRACOTTA, roughness: 0.8 });
 const WATER_BARRIER_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WATER_BARRIER_BROWN, roughness: 0.85 });
 
 /**
@@ -390,7 +395,22 @@ export const WINDMILL_BLADE_Y = 0.03;
 export const WINDMILL_BLADE_HALF_HEIGHT = 0.028;
 
 function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [number, number], laneHalfWidth: number, gapFraction: number): ObstacleResult {
-  const postHeight = 0.14;
+  // A real, confirmed VISUAL bug fixed here (found from a screenshot, not
+  // a guess): postHeight (0.14) used to be almost 2.5x the blade's own
+  // height band (WINDMILL_BLADE_Y +/- WINDMILL_BLADE_HALF_HEIGHT, which
+  // the earlier physics fix above deliberately pinned near the ground so
+  // the blade actually intersects the ball) -- a tall bare pole standing
+  // up out of an unrelated flat plank lying near its base, not a "hub the
+  // blade spins around." From any low, near-eye-level camera angle (the
+  // default gameplay view, not the top-down establishing shot) this reads
+  // as two disconnected props, not a windmill at all -- confirmed
+  // directly, not assumed, by screenshotting hole 6 from a side angle.
+  // Shortened to bracket the blade's own real height band instead, so
+  // the post visually reads as a short hub the blade actually spins
+  // around. Purely cosmetic -- doesn't touch WINDMILL_BLADE_Y/
+  // WINDMILL_BLADE_HALF_HEIGHT or the spin itself, so the tuned ball-vs-
+  // blade physics (and its own regression test) are untouched.
+  const postHeight = 0.065;
   const postRadius = 0.012;
   const bladeHalfLength = safeWindmillBladeHalfLength(laneHalfWidth * gapFraction, laneHalfWidth);
   const bladeHalfThickness = 0.006;
@@ -402,6 +422,17 @@ function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [numbe
   postMesh.position.set(position[0], postHeight / 2, position[1]);
   postMesh.castShadow = true;
   scene.add(postMesh);
+
+  // A small visible hub cap at the blade's own rotation height -- without
+  // it, a paper-thin blade (0.012m thick) reads as unattached debris
+  // floating near the post rather than a rotor mounted on it, especially
+  // from any angle that doesn't line up edge-on with the post. Mesh only
+  // (no collider): purely a visual anchor, the post's own cylinder
+  // collider already covers the ball-relevant collision in this footprint.
+  const hubMesh = new THREE.Mesh(new THREE.SphereGeometry(postRadius * 1.8, 10, 8), WINDMILL_POST_MATERIAL);
+  hubMesh.position.set(position[0], WINDMILL_BLADE_Y, position[1]);
+  hubMesh.castShadow = true;
+  scene.add(hubMesh);
 
   // A free-standing kinematic-velocity body -- no joint needed at all
   // (simpler than Python's revolute-joint approach, which needed one
@@ -445,7 +476,7 @@ function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [numbe
   // underneath it actually rotated.
   trackBody(bladeBody, bladeMesh);
 
-  return { handles: [{ body: postBody, mesh: postMesh }, { body: bladeBody, mesh: bladeMesh }] };
+  return { handles: [{ body: postBody, mesh: postMesh }, { mesh: hubMesh }, { body: bladeBody, mesh: bladeMesh }] };
 }
 
 const GATE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.GATE_CAUTION_YELLOW, roughness: 0.55, metalness: 0.15 });
@@ -680,6 +711,52 @@ export function buildSlopeGrid(
 }
 
 /**
+ * Given two adjacent segment headings (radians) sharing a bend waypoint,
+ * and a rail offset from each segment's own centerline, returns how far
+ * EACH segment's own rail should be trimmed back from that waypoint (or
+ * extended past it, if the result is negative) so the two rails' outer
+ * edges meet exactly at the bend instead of overlapping or gapping --
+ * the real intersection of the two offset lines (2D line-line
+ * intersection), the same approach course.ts's own wall miter already
+ * uses for the perimeter walls (course.ts's prevForward/nextForward/d/t1
+ * pattern), generalized here to an arbitrary offset distance instead of
+ * a fixed lane half-width, and to BOTH segments meeting the bend (not
+ * just the "prev" one) since this caller needs to inset each segment's
+ * own end independently. Verified numerically (not just derived) against
+ * a range of bend angles and unequal offsets before use here -- see the
+ * PR/commit history for the throwaway verification script.
+ *
+ * Returns `{ trimPrev, trimNext }`: `trimPrev` is how far the PREV
+ * segment's rail should be moved back from its own end point (positive
+ * = trim inward, matching how spawnIslandMound already used its old flat
+ * INTERIOR_INSET); `trimNext` is the same for the NEXT segment's start
+ * point. Clamped to >= 0 (never extends a rail past the waypoint) since
+ * the bug this fixes is overlap, not gaps -- a small gap on a bend's
+ * outer edge is far less visually jarring than genuinely crossing
+ * geometry, and extending untested rails past a waypoint risks a new,
+ * unverified visual artifact this function was never asked to fix.
+ */
+function railBendTrim(
+  prevRad: number,
+  nextRad: number,
+  prevOffset: number,
+  nextOffset: number,
+  side: 1 | -1,
+): { trimPrev: number; trimNext: number } {
+  const prevForward: [number, number] = [Math.cos(prevRad), Math.sin(prevRad)];
+  const nextForward: [number, number] = [Math.cos(nextRad), Math.sin(nextRad)];
+  const prevPerp: [number, number] = [-Math.sin(prevRad), Math.cos(prevRad)];
+  const nextPerp: [number, number] = [-Math.sin(nextRad), Math.cos(nextRad)];
+  const p1: [number, number] = [prevPerp[0] * prevOffset * side, prevPerp[1] * prevOffset * side];
+  const p2: [number, number] = [nextPerp[0] * nextOffset * side, nextPerp[1] * nextOffset * side];
+  const d = prevForward[0] * nextForward[1] - prevForward[1] * nextForward[0];
+  if (Math.abs(d) < 1e-4) return { trimPrev: 0, trimNext: 0 }; // parallel/straight -- nothing to miter
+  const t1 = ((p2[0] - p1[0]) * nextForward[1] - (p2[1] - p1[1]) * nextForward[0]) / d;
+  const s = ((p2[0] - p1[0]) * prevForward[1] - (p2[1] - p1[1]) * prevForward[0]) / d;
+  return { trimPrev: Math.max(0, -t1), trimNext: Math.max(0, s) };
+}
+
+/**
  * Real, visible elevation for a water hole -- NOT a change to the actual
  * fairway/ball height (that stays exactly at FAIRWAY_TOP_Y, so the baked
  * swing keyframes/STRIKE_HEIGHT never need to change, avoiding the exact
@@ -737,31 +814,58 @@ export function spawnIslandMound(
     // mound slope used to run the segment's own FULL length, all the way
     // to each waypoint -- fine for the two true open ends of the whole
     // hole (the tee's own start, the cup's own end), but at an INTERIOR
-    // waypoint (a real bend between two segments), the NEXT segment's own
-    // slope starts from that exact same point too, angled along ITS OWN
-    // (different) heading. Two full-length slopes meeting at a bend point
-    // in different directions don't just touch there -- they visibly
-    // cross through the green's own interior, confirmed directly from a
-    // screenshot (a diagonal "X" of tan slope panels cutting across the
-    // fairway at Island Green's two hairpin turns). Unlike course.ts's
-    // walls (which get a real per-corner miter), this is a much smaller,
-    // purely decorative surface -- insetting each slope's own ends at any
-    // INTERIOR waypoint by a real margin (bigger than MOUND_WIDTH, so the
-    // two neighboring slopes can never reach far enough to cross) is
-    // enough to remove the crossing entirely without needing full miter
-    // geometry. The true open ends (the tee's start, the cup's end) never
-    // get inset -- there's no neighboring segment's slope there to
-    // conflict with, and insetting would just leave a real gap in the
-    // water skirt right where the hole visually starts/ends.
-    const INTERIOR_INSET = MOUND_WIDTH + 0.2;
-    const insetStart = i > 0 ? INTERIOR_INSET : 0;
-    const insetEnd = i < segments.length - 1 ? INTERIOR_INSET : 0;
+    // waypoint where the NEXT segment's own slope starts from that exact
+    // same point too, angled along ITS OWN (different) heading, two
+    // full-length slopes meeting at a bend point don't just touch there --
+    // they visibly cross through the green's own interior, confirmed
+    // directly from a screenshot (a diagonal "X" of tan slope panels
+    // cutting across the fairway at Island Green's two hairpin turns).
+    //
+    // Originally "fixed" with a flat inset margin (MOUND_WIDTH + 0.2)
+    // applied at every interior waypoint regardless of the actual bend
+    // angle or whether the neighboring segment even has a mound there at
+    // all -- two real, separate bugs confirmed later on Balancing Act
+    // (whose segments are all perfectly straight, angleDeg identical
+    // throughout, with alternating enabled/disabled mounds around its
+    // open "beam" gaps): a flat inset applied to a STRAIGHT continuation
+    // needlessly shortens the mound by ~0.4m for no geometric reason (a
+    // straight join needs zero inset), and applied next to a DISABLED
+    // neighbor (no competing mound there to avoid crossing) it shortens
+    // the mound against nothing, leaving a real, visible gap between the
+    // platform's actual edge and where the trimmed mound slope starts --
+    // exactly the "floating brown segment, not touching the platform"
+    // look reported directly. Fixed with the same real per-corner miter
+    // (railBendTrim, above) the barrier curb below already uses, gated on
+    // the neighbor actually being enabled -- see aInsetFor/bInsetFor,
+    // computed per SIDE inside the loop below since the correct trim
+    // differs between the bend's inner (pinching) and outer (gapping)
+    // edge, not a single shared value for both.
     const forward: [number, number] = [Math.cos(rad), Math.sin(rad)];
-    const aInset: [number, number] = [a[0] + forward[0] * insetStart, a[1] + forward[1] * insetStart];
-    const bInset: [number, number] = [b[0] - forward[0] * insetEnd, b[1] - forward[1] * insetEnd];
+    const barrierOffsetOf = (idx: number) => segments[idx].laneHalfWidth + (WALL_HALF_THICKNESS + MOUND_INNER_MARGIN) / 2;
+    const barrierOffset = barrierOffsetOf(i);
+    const outerOffsetOf = (idx: number) => segments[idx].laneHalfWidth + MOUND_INNER_MARGIN + MOUND_WIDTH;
+    const radOf = (idx: number) => Math.atan2(waypoints[idx + 1][1] - waypoints[idx][1], waypoints[idx + 1][0] - waypoints[idx][0]);
+    const prevMoundEnabled = i > 0 && enabledMask[i - 1];
+    const nextMoundEnabled = i < segments.length - 1 && enabledMask[i + 1];
 
     const lengthSteps = Math.max(2, Math.round(seg.length * 3));
     for (const side of [1, -1] as const) {
+      // Mound trim: computed against the OUTER edge's own offset (the
+      // wider of the two rails this slope has), conservative for the
+      // inner edge too -- a slightly larger trim than the inner edge
+      // strictly needs is an invisible few extra centimeters of setback,
+      // while under-trimming it would let it cross, the actual bug class
+      // this whole function exists to prevent.
+      let moundTrimStart = 0;
+      let moundTrimEnd = 0;
+      if (prevMoundEnabled) {
+        moundTrimStart = railBendTrim(radOf(i - 1), rad, outerOffsetOf(i - 1), outerOffsetOf(i), side).trimNext;
+      }
+      if (nextMoundEnabled) {
+        moundTrimEnd = railBendTrim(rad, radOf(i + 1), outerOffsetOf(i), outerOffsetOf(i + 1), side).trimPrev;
+      }
+      const aInset: [number, number] = [a[0] + forward[0] * moundTrimStart, a[1] + forward[1] * moundTrimStart];
+      const bInset: [number, number] = [b[0] - forward[0] * moundTrimEnd, b[1] - forward[1] * moundTrimEnd];
       const topA: [number, number] = [aInset[0] + perp[0] * innerOffset * side, aInset[1] + perp[1] * innerOffset * side];
       const topB: [number, number] = [bInset[0] + perp[0] * innerOffset * side, bInset[1] + perp[1] * innerOffset * side];
       const botA: [number, number] = [aInset[0] + perp[0] * outerOffset * side, aInset[1] + perp[1] * outerOffset * side];
@@ -796,20 +900,33 @@ export function spawnIslandMound(
       // geometry auditor, scripts/geometry-overlap-audit.mjs -- not a
       // screenshot this time, an exact computed number: two barrier
       // curbs meeting at Island Green's real hairpin bends overlapped by
-      // 0.077m, well past any intentional weld). This barrier used
-      // `seg.length`/the RAW, un-inset `a`/`b` -- running the segment's
-      // FULL length all the way to each waypoint, same bug the slope
-      // grid right above this had before it was fixed to use
-      // aInset/bInset instead. The barrier is built from the exact same
-      // per-segment loop as that slope grid and shares its own real
-      // reason to stop short at an INTERIOR waypoint (the next segment's
-      // own barrier reaches that same point from a different heading);
-      // reusing aInset/bInset here closes it the same way, verified by
-      // re-running that auditor afterward (0 findings, not just assumed).
-      const midInset: [number, number] = [(aInset[0] + bInset[0]) / 2, (aInset[1] + bInset[1]) / 2];
-      const insetSegLength = Math.hypot(bInset[0] - aInset[0], bInset[1] - aInset[1]);
+      // 0.077m, well past any intentional weld). An earlier fix reused
+      // the mound slope's own flat INTERIOR_INSET (aInset/bInset) here,
+      // which cleared the audit at the time but was never actually
+      // correct -- a fixed centerline setback only clears a neighboring
+      // offset rail up to a certain bend sharpness (the true clearance
+      // scales with offset/tan(turnAngle/2)), and Island Green's sharper
+      // bend (100 degrees vs the other join's 90) exceeded it, so the
+      // "verified" claim silently stopped holding. Fixed properly this
+      // time with a real per-corner miter (railBendTrim, above -- the
+      // same 2D line-line intersection course.ts's own wall miter uses,
+      // generalized to the barrier's own offset), which scales with the
+      // ACTUAL bend angle at each join instead of a flat guess -- so it
+      // can't quietly break again the next time a hole has a sharper
+      // corner than whatever screenshot this was last tuned against.
+      let barrierTrimStart = 0;
+      let barrierTrimEnd = 0;
+      if (prevMoundEnabled) {
+        barrierTrimStart = railBendTrim(radOf(i - 1), rad, barrierOffsetOf(i - 1), barrierOffset, side).trimNext;
+      }
+      if (nextMoundEnabled) {
+        barrierTrimEnd = railBendTrim(rad, radOf(i + 1), barrierOffset, barrierOffsetOf(i + 1), side).trimPrev;
+      }
+      const barrierAInset: [number, number] = [a[0] + forward[0] * barrierTrimStart, a[1] + forward[1] * barrierTrimStart];
+      const barrierBInset: [number, number] = [b[0] - forward[0] * barrierTrimEnd, b[1] - forward[1] * barrierTrimEnd];
+      const midInset: [number, number] = [(barrierAInset[0] + barrierBInset[0]) / 2, (barrierAInset[1] + barrierBInset[1]) / 2];
+      const insetSegLength = Math.hypot(barrierBInset[0] - barrierAInset[0], barrierBInset[1] - barrierAInset[1]);
       const barrierInner = seg.laneHalfWidth + WALL_HALF_THICKNESS;
-      const barrierOffset = (barrierInner + innerOffset) / 2;
       const barrierHalfWidth = (innerOffset - barrierInner) / 2;
       const barrierMesh = new THREE.Mesh(
         new THREE.BoxGeometry(insetSegLength, topY, barrierHalfWidth * 2),

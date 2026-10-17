@@ -75,10 +75,27 @@ const RAW_SUM_AMPLITUDE = 0.5 + 0.3 + 0.35;
  * "rolling hills" reads as unambiguous raised terrain from any angle. */
 export function bumpHeight(u: number, v: number, amplitude: number = BUMP_AMPLITUDE): number {
   const taper = (1 - u * u) ** 2;
+  // A real, confirmed visual mismatch tuned down here (found from a user
+  // screenshot circling Rolling Hills' own wall ridge, both sides): the
+  // wall samples this SAME function at a fixed v=+/-0.85 (see
+  // buildHillySegment's wall loop) while the floor's own bumps read
+  // centered near v=0 -- and this mixed term's `v*0.7` coefficient put
+  // the wall's own ridge wave a real ~78 degrees out of phase from the
+  // floor's own bump pattern at that v, so the wall's crests/troughs
+  // landed at visibly different points along the lane than the floor
+  // bumps directly beneath them, reading as though the wall were doing
+  // its own independent wavy thing instead of following the terrain it
+  // borders. Not a bug -- both the floor and wall math were exactly
+  // correct for what they each computed -- but a real tuning mismatch
+  // between them. Cut 0.7 -> 0.25 (phase shift at the wall's real v=0.85
+  // now ~28 degrees, not ~78) so the wall's ridge tracks much closer to
+  // the floor's own bump timing, while still keeping real (just gentler)
+  // v-variation -- a flat wall with zero v-term would read as not
+  // following the terrain's width-wise shape at all.
   const rawSum =
     Math.sin(u * 3.1 + 0.6) * 0.5 +
     Math.sin(v * 4.2 - 0.4) * 0.3 +
-    Math.sin((u + v * 0.7) * 2.3) * 0.35;
+    Math.sin((u + v * 0.25) * 2.3) * 0.35;
   const upwardOnly = (rawSum + RAW_SUM_AMPLITUDE) / 2; // remapped to [0, RAW_SUM_AMPLITUDE]
   return upwardOnly * amplitude * taper;
 }

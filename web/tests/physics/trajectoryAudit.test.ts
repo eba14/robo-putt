@@ -268,17 +268,26 @@ function wallLines(hole: Hole): { point: [number, number]; dir: [number, number]
   }
 
   // A real, confirmed THIRD gap in this function, found the same way as
-  // the previous two: every bend's OUTER edge gets its own real bridge
-  // wall(s) (course.ts's bridgeSegment, p1->miter and miter->p2, or a
-  // direct p1->p2 for a near-parallel join) -- a completely real,
-  // intended wall, just one this function never modeled at all. Hand-
-  // traced on Bank Shot's own 30deg bend: a real bounce there (existing
-  // velocity in, existing velocity out, the signature of hitting solid
-  // geometry, not a spurious one) kept reading as "far from any wall"
-  // simply because this function had never heard of the bridge. Rebuilds
-  // course.ts's exact miter/inner-edge logic (same reasoning
-  // cornerMiter.test.ts already locks in as a regression) rather than
-  // approximating it.
+  // the previous two: every bend gets a real bridge piece closing its
+  // wall seam (course.ts's per-corner Clipper-offset bridge, see its own
+  // comment there) -- a completely real, intended wall, just one this
+  // function never modeled at all. Rebuilt here to match course.ts's
+  // CURRENT implementation (replaced this session: a hand-derived
+  // miter-point computation -> a real path-offsetting library) -- this
+  // reconstruction doesn't need to replicate Clipper's own join math (the
+  // whole point of switching was to stop hand-deriving that), just needs
+  // to cover the same real-world area course.ts's bridge occupies, so a
+  // legitimate bounce there isn't mistaken for a spurious one. The
+  // bridge's own two anchor points (p1, p2 -- each segment's own wall
+  // rail endpoint at this side, exactly matching course.ts's
+  // shiftedSegLine) are the same for any join algorithm; a direct p1->p2
+  // line with the ordinary wall thickness, regardless of inner/outer
+  // side, is a safe, simple superset of whatever exact shape the real
+  // bridge ends up taking (course.ts's own natural-overlap check only
+  // ever SKIPS building a bridge when p1/p2's rails already connect on
+  // their own -- in which case the per-segment wall lines above already
+  // cover this area anyway, so adding this line unconditionally is
+  // harmless, not a double-count that could mask a real gap).
   for (let i = 1; i < waypoints.length - 1; i++) {
     const wp = waypoints[i];
     const prevSeg = hole.segments[i - 1];
@@ -288,44 +297,17 @@ function wallLines(hole: Hole): { point: [number, number]; dir: [number, number]
 
     const prevRad = THREE.MathUtils.degToRad(prevSeg.angleDeg);
     const nextRad = THREE.MathUtils.degToRad(nextSeg.angleDeg);
-    const prevForward: [number, number] = [Math.cos(prevRad), Math.sin(prevRad)];
-    const nextForward: [number, number] = [Math.cos(nextRad), Math.sin(nextRad)];
     const prevPerp: [number, number] = [-Math.sin(prevRad), Math.cos(prevRad)];
     const nextPerp: [number, number] = [-Math.sin(nextRad), Math.cos(nextRad)];
 
     for (const side of [1, -1]) {
       const p1: [number, number] = [wp[0] + prevPerp[0] * prevSeg.laneHalfWidth * side, wp[1] + prevPerp[1] * prevSeg.laneHalfWidth * side];
       const p2: [number, number] = [wp[0] + nextPerp[0] * nextSeg.laneHalfWidth * side, wp[1] + nextPerp[1] * nextSeg.laneHalfWidth * side];
-      const gapLen = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
-      if (gapLen < 0.005) continue;
-
-      const d = prevForward[0] * nextForward[1] - prevForward[1] * nextForward[0];
-      let miter: [number, number] | null = null;
-      let isInnerEdge = false;
-      if (Math.abs(d) > 1e-4) {
-        const t1 = ((p2[0] - p1[0]) * nextForward[1] - (p2[1] - p1[1]) * nextForward[0]) / d;
-        if (t1 > 1e-4) {
-          const candidate: [number, number] = [p1[0] + prevForward[0] * t1, p1[1] + prevForward[1] * t1];
-          if (Math.hypot(candidate[0] - wp[0], candidate[1] - wp[1]) < 2) miter = candidate;
-        } else {
-          isInnerEdge = true;
-        }
-      }
-
-      const addBridgeLine = (a: [number, number], b: [number, number]) => {
-        const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-        if (len < 0.005) return;
-        const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
-        const mid: [number, number] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-        lines.push({ point: mid, dir: [Math.cos(ang), Math.sin(ang)], halfLen: len / 2 + PERIMETER_WALL_HALF_THICKNESS, halfThickness: PERIMETER_WALL_HALF_THICKNESS });
-      };
-
-      if (miter) {
-        addBridgeLine(p1, miter);
-        addBridgeLine(miter, p2);
-      } else if (!isInnerEdge) {
-        addBridgeLine(p1, p2);
-      }
+      const len = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+      if (len < 0.005) continue;
+      const ang = Math.atan2(p2[1] - p1[1], p2[0] - p1[0]);
+      const mid: [number, number] = [(p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2];
+      lines.push({ point: mid, dir: [Math.cos(ang), Math.sin(ang)], halfLen: len / 2 + PERIMETER_WALL_HALF_THICKNESS, halfThickness: PERIMETER_WALL_HALF_THICKNESS });
     }
   }
   return lines;

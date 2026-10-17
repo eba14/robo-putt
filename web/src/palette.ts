@@ -34,3 +34,19 @@ export const WATER_BARRIER_BROWN = 0x3d2817;
 // way real barrier-gate hardware uses yellow/black rather than blending
 // into the surroundings.
 export const GATE_CAUTION_YELLOW = 0xd9a520;
+
+// A real, confirmed root cause found only after a long chain of perimeter-
+// wall geometry investigations kept turning up clean: the default/
+// unshaped course obstacle (hazards.ts's spawnObstacle, "a cross-lane
+// bank-shot wall") used the EXACT same WOOD_RAIL color as the real
+// perimeter barrier it stands apart from -- a short, free-standing wall
+// placed deliberately out in the middle of the fairway (Bank Shot's own
+// gameplay mechanic: putt the ball off it) is supposed to look like
+// that, but with zero color distinction from the boundary rails, it
+// reads as a broken, disconnected piece of the perimeter instead,
+// however correctly it's actually built and positioned. A terracotta
+// clay tone, warm but clearly distinct from both WOOD_RAIL and the
+// gate's own caution yellow (already reserved for "the one that moves"),
+// marks this one as "a deliberate thing to bank off of," the same
+// at-a-glance-different principle GATE_CAUTION_YELLOW was added for.
+export const BANK_WALL_TERRACOTTA = 0xb5542a;
