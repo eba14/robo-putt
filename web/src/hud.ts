@@ -115,12 +115,12 @@ export class HudPanel {
    * phase actually goes live (direct counterpart to game.py's
    * show_hole_intro), so the player has a beat to read what's coming
    * instead of the course just appearing mid-thought. */
-  showHoleIntro(holeNumber: number, totalHoles: number, name: string, difficulty: string, par: number) {
+  showHoleIntro(holeNumber: number, totalHoles: number, name: string, par: number) {
     this.holeIntroEl.innerHTML = `
       <div class="hole-intro-card">
         <div class="hole-intro-number">Hole ${holeNumber} / ${totalHoles}</div>
         <div class="hole-intro-name">${name}</div>
-        <div class="hole-intro-detail">${difficultySpan(difficulty)} &ndash; Par ${par}</div>
+        <div class="hole-intro-detail">Par ${par}</div>
       </div>
     `;
     this.holeIntroEl.style.visibility = 'visible';
@@ -171,7 +171,6 @@ export class HudPanel {
 
   setHeader(
     name: string,
-    difficulty: string,
     par: number,
     strokes: number,
     elapsedSeconds: number,
@@ -186,7 +185,7 @@ export class HudPanel {
       ? `Best: ${best.bestStrokes} strokes / ${best.bestTime.toFixed(1)}s`
       : 'Best: --';
     this.headerEl.innerHTML =
-      `<div class="hud-title">${name} (${difficultySpan(difficulty)}) &ndash; Par ${par}</div>` +
+      `<div class="hud-title">${name} &ndash; Par ${par}</div>` +
       `<div>Strokes: ${strokes}&nbsp;&nbsp;&nbsp;Time: ${minutes}:${seconds}</div>` +
       (roundScoreLabel ? `<div class="hud-round">${roundScoreLabel}</div>` : '') +
       `<div class="hud-best">${bestLine}</div>`;
@@ -228,12 +227,3 @@ function colorToCss(color: Color): string {
   return `rgb(${Math.round(color.r * 255)}, ${Math.round(color.g * 255)}, ${Math.round(color.b * 255)})`;
 }
 
-/** Wraps a difficulty word in a colored span (green/amber/red for
- * easy/medium/hard) -- `difficulty` is always exactly one of `Hole`'s
- * literal union values, so it doubles safely as the CSS class suffix. The
- * power bar already color-codes by value elsewhere in this same HUD; this
- * just applies that same idea to the one other place severity is shown as
- * plain, uncoded text. */
-function difficultySpan(difficulty: string): string {
-  return `<span class="difficulty-${difficulty}">${difficulty}</span>`;
-}

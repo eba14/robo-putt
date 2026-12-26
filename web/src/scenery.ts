@@ -16,6 +16,8 @@
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import type { CleanupHandle } from './geometry';
+import type { HoleSegment } from './coursePath';
+import { walkSegments } from './coursePath';
 
 function mulberry32(seed: number) {
   let s = seed | 0;
@@ -138,29 +140,21 @@ function isInsideAnyLane(x: number, z: number, rects: LaneRect[]): boolean {
 }
 
 /**
- * Scatters trees/bushes/rocks in the rough around ONE segment's own lane,
- * clear of that segment itself (laneHalfWidth + a real margin) -- but ALSO
- * re-checked against `allLaneRects` (every segment's own footprint for the
- * WHOLE hole, not just this one) before a candidate position is accepted.
+ * Scatters trees/bushes/rocks in the rough around the hole's actual path.
  *
- * A real, confirmed bug fixed here: each call only ever kept new scenery
- * off its OWN segment's lane -- fine for a straight hole, but a real,
- * physically consequential bug at any real bend: a spot placed "safely
- * outside" segment 1's own lane can still land squarely inside segment
- * 0's actual fairway once the two meet at a sharp enough angle (segment
- * 1's own "outward" direction can point straight back across segment 0's
- * lane near the join). Direct, confirmed report: a tree on The Dogleg's
- * real ~88deg bend spawned at (2.032, -0.238) -- 1.059m clear of segment
- * 1's own centerline (comfortably outside ITS OWN 0.48 half-width plus
- * margin) but only 0.238m from segment 0's, deep inside segment 0's real
- * 0.5-half-width lane. Invisible while scenery was mesh-only (nothing to
- * collide with), but became a real, ball-deflecting obstacle the moment
- * trees got solid colliders (this same pass, see spawnTree's own
- * comment) -- a tree sitting in the middle of the fairway. Fixed with a
- * real rejection check against every segment's own lane rect (not just
- * this call's own), retried a few times before giving up on that one
- * prop -- a slightly sparser scatter near a sharp bend is a fully
- * acceptable trade for "never spawns inside the playable lane."
+ * Previously this computed a single straight-line vector from teeXY to
+ * holeXY and scattered candidates around that midpoint along that axis.
+ * For any bent hole that diagonal axis doesn't align with any real segment
+ * -- on a sharp dogleg (90°) the scatter axis is at ~45° to both arms, so
+ * trees end up along a direction that cuts diagonally across the whole
+ * course rather than flanking the actual fairway. Fixed by walking the
+ * real segment chain (walkSegments) and scattering from each segment's
+ * own midpoint along its own forward/perp axes, so scenery always hugs
+ * the shape of the hole rather than its straight-line chord.
+ *
+ * The allLaneRects rejection check (every segment's real footprint for the
+ * whole hole) is kept -- a spot placed "safely outside" segment 1's own
+ * lane can still land inside segment 0's fairway at a sharp enough bend.
  */
 export function spawnScenery(
   world: RAPIER.World,
@@ -170,6 +164,7 @@ export function spawnScenery(
   laneHalfWidth: number,
   elevated: boolean,
   allLaneRects: LaneRect[] = [],
+  segments?: HoleSegment[],
 ): CleanupHandle[] {
   // Water holes already read as "not empty rough" from the water/shore
   // rocks alone -- trees standing in open water would look wrong, so
@@ -180,29 +175,78 @@ export function spawnScenery(
   const handles: CleanupHandle[] = [];
   const rand = mulberry32(seedCounter++);
 
-  const dx = holeXY[0] - teeXY[0];
-  const dy = holeXY[1] - teeXY[1];
-  const laneLength = Math.hypot(dx, dy);
-  const laneAngle = Math.atan2(dy, dx);
-  const forward: [number, number] = [Math.cos(laneAngle), Math.sin(laneAngle)];
-  const perp: [number, number] = [-forward[1], forward[0]];
-  const midX = (teeXY[0] + holeXY[0]) / 2;
-  const midY = (teeXY[1] + holeXY[1]) / 2;
+  // Build a list of per-segment scatter zones from the real walked path.
+  // Each zone has: its own midpoint, its own forward and perp axes (from
+  // the segment's angleDeg), its own half-length, and its own clearance
+  // margin. This replaces the single straight tee-to-cup midpoint/axis.
+  interface ScatterZone {
+    midX: number;
+    midY: number;
+    forward: [number, number];
+    perp: [number, number];
+    halfLen: number;
+    clearMargin: number;
+  }
 
-  const clearMargin = laneHalfWidth + 0.18;
-  const spread = laneLength / 2 + 0.6;
+  const zones: ScatterZone[] = [];
 
-  // Retries a candidate (along, side) pick up to MAX_PLACEMENT_ATTEMPTS
-  // times, rejecting any that land inside ANY segment's real lane --
-  // returns null (caller skips that one prop) if every attempt fails,
-  // which only ever happens for a tight/unlucky spot near a sharp bend.
-  const MAX_PLACEMENT_ATTEMPTS = 6;
-  function pickClearSpot(marginFn: () => number): [number, number] | null {
+  if (segments && segments.length > 0) {
+    const { waypoints } = walkSegments(segments, teeXY);
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const a = waypoints[i];
+      const b = waypoints[i + 1];
+      const rad = THREE.MathUtils.degToRad(seg.angleDeg);
+      const fwd: [number, number] = [Math.cos(rad), Math.sin(rad)];
+      const perp: [number, number] = [-fwd[1], fwd[0]];
+      zones.push({
+        midX: (a[0] + b[0]) / 2,
+        midY: (a[1] + b[1]) / 2,
+        forward: fwd,
+        perp,
+        halfLen: seg.length / 2 + 0.4,
+        clearMargin: seg.laneHalfWidth + 0.18,
+      });
+    }
+  } else {
+    // Fallback: single zone from tee to hole (straight-line, old behavior).
+    // Used when segments aren't passed -- keeps the signature backward-
+    // compatible for any caller that doesn't have segments handy.
+    const dx = holeXY[0] - teeXY[0];
+    const dy = holeXY[1] - teeXY[1];
+    const laneLength = Math.hypot(dx, dy);
+    const laneAngle = Math.atan2(dy, dx);
+    const fwd: [number, number] = [Math.cos(laneAngle), Math.sin(laneAngle)];
+    const perp: [number, number] = [-fwd[1], fwd[0]];
+    zones.push({
+      midX: (teeXY[0] + holeXY[0]) / 2,
+      midY: (teeXY[1] + holeXY[1]) / 2,
+      forward: fwd,
+      perp,
+      halfLen: laneLength / 2 + 0.6,
+      clearMargin: laneHalfWidth + 0.18,
+    });
+  }
+
+  // Retries a candidate pick up to MAX_PLACEMENT_ATTEMPTS times across
+  // any randomly-chosen zone, rejecting any that land inside ANY segment's
+  // real lane. Returns null if every attempt fails (only near a sharp bend).
+  const MAX_PLACEMENT_ATTEMPTS = 8;
+  function pickClearSpot(marginFn: (clearMargin: number) => number): [number, number] | null {
     for (let attempt = 0; attempt < MAX_PLACEMENT_ATTEMPTS; attempt++) {
-      const along = (rand() * 2 - 1) * spread;
-      const side = (rand() < 0.5 ? -1 : 1) * marginFn();
-      const x = midX + forward[0] * along + perp[0] * side;
-      const z = midY + forward[1] * along + perp[1] * side;
+      // Pick a random zone weighted by half-length (longer segments get
+      // proportionally more scenery).
+      const totalLen = zones.reduce((s, z) => s + z.halfLen, 0);
+      let r = rand() * totalLen;
+      let zone = zones[zones.length - 1];
+      for (const z of zones) {
+        r -= z.halfLen;
+        if (r <= 0) { zone = z; break; }
+      }
+      const along = (rand() * 2 - 1) * zone.halfLen;
+      const side = (rand() < 0.5 ? -1 : 1) * marginFn(zone.clearMargin);
+      const x = zone.midX + zone.forward[0] * along + zone.perp[0] * side;
+      const z = zone.midY + zone.forward[1] * along + zone.perp[1] * side;
       if (!isInsideAnyLane(x, z, allLaneRects)) return [x, z];
     }
     return null;
@@ -213,22 +257,21 @@ export function spawnScenery(
   // ~0.14, plus up to ~0.08 of cluster offset) extends well past that;
   // confirmed directly that clearMargin alone let a canopy visibly hang
   // over the wall into the lane.
-  const treeMargin = clearMargin + 0.22;
   const treeCount = 10 + Math.floor(rand() * 6);
   for (let i = 0; i < treeCount; i++) {
-    const spot = pickClearSpot(() => treeMargin + rand() * 0.7);
+    const spot = pickClearSpot((cm) => cm + 0.22 + rand() * 0.7);
     if (spot) spawnTree(world, scene, spot[0], spot[1], rand, handles);
   }
 
   const bushCount = 6 + Math.floor(rand() * 5);
   for (let i = 0; i < bushCount; i++) {
-    const spot = pickClearSpot(() => clearMargin + rand() * 0.4);
+    const spot = pickClearSpot((cm) => cm + rand() * 0.4);
     if (spot) spawnBush(scene, spot[0], spot[1], rand, handles);
   }
 
   const rockCount = 3 + Math.floor(rand() * 4);
   for (let i = 0; i < rockCount; i++) {
-    const spot = pickClearSpot(() => clearMargin + rand() * 0.3);
+    const spot = pickClearSpot((cm) => cm + rand() * 0.3);
     if (spot) spawnRock(scene, spot[0], spot[1], rand, handles);
   }
 

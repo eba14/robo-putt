@@ -1082,6 +1082,22 @@ export function spawnBeamWater(
   segEnd: [number, number],
   laneHalfWidth: number,
   clearanceHalfWidth: number,
+  // The real half-width of whatever WALLED segment sits immediately
+  // before/after this beam (undefined if that end has no such neighbor,
+  // e.g. an open tee). See the end-cap block below (built alongside the
+  // longitudinal barrier) for why this is needed: a real, confirmed bug
+  // found from a screenshot (a bright green wedge visibly cutting into
+  // the water right where a wide pad narrows down into the beam) --
+  // the longitudinal barrier above is deliberately trimmed to the beam's
+  // OWN length (see its own comment on why reusing the water's longer
+  // `size` here would cut across the wider neighbor's real fairway), but
+  // that means neither the barrier NOR the water (which only starts
+  // clearanceHalfWidth out) ever covered the short PERPENDICULAR strip
+  // of the neighbor's own fairway edge, from this beam's narrow
+  // laneHalfWidth out to the neighbor's own real (wider) half-width,
+  // sitting exactly at the waypoint where the two segments meet -- a
+  // real, un-bordered floor edge open to the water below/beside it.
+  endNeighborHalfWidths: [number | undefined, number | undefined] = [undefined, undefined],
 ): CleanupHandle[] {
   const handles: CleanupHandle[] = [];
   const dx = segEnd[0] - segStart[0];
@@ -1218,6 +1234,37 @@ export function spawnBeamWater(
       barrierMesh.receiveShadow = true;
       scene.add(barrierMesh);
       handles.push({ mesh: barrierMesh });
+    }
+
+    // End caps -- see this function's own parameter comment on
+    // endNeighborHalfWidths for the exact bug this closes. At each end
+    // where a real (walled) neighbor is WIDER than this beam, a short
+    // perpendicular barrier piece covers exactly the strip from this
+    // beam's own edge (laneHalfWidth) out to that neighbor's real edge,
+    // sitting right at the shared waypoint -- the one piece of the
+    // neighbor's own fairway edge neither the longitudinal barrier above
+    // (trimmed to the beam's own length on purpose) nor the water (which
+    // only starts past clearanceHalfWidth) ever covered.
+    const ENDCAP_THICKNESS = 0.05;
+    const endPoints: [[number, number], number | undefined][] = [[segStart, endNeighborHalfWidths[0]], [segEnd, endNeighborHalfWidths[1]]];
+    for (const [point, neighborHalfWidth] of endPoints) {
+      if (neighborHalfWidth === undefined) continue;
+      const outerHalf = Math.min(neighborHalfWidth, clearanceHalfWidth);
+      const capHalfWidth = (outerHalf - laneHalfWidth) / 2;
+      if (capHalfWidth <= 0) continue;
+      const capOffset = (laneHalfWidth + outerHalf) / 2;
+      const capBarrierTop = FAIRWAY_TOP_Y;
+      const capBarrierBottom = BARRIER_BOTTOM_Y;
+      const capHalfHeight = (capBarrierTop - capBarrierBottom) / 2;
+      const capMesh = new THREE.Mesh(new THREE.BoxGeometry(ENDCAP_THICKNESS, capHalfHeight * 2, capHalfWidth * 2), WATER_BARRIER_MATERIAL);
+      capMesh.position.set(
+        point[0] + perp[0] * capOffset * side, (capBarrierTop + capBarrierBottom) / 2, point[1] + perp[1] * capOffset * side,
+      );
+      capMesh.quaternion.set(yaw.x, yaw.y, yaw.z, yaw.w);
+      capMesh.castShadow = true;
+      capMesh.receiveShadow = true;
+      scene.add(capMesh);
+      handles.push({ mesh: capMesh });
     }
 
     // A couple of shore-rock accents right at the beam's own edge on this

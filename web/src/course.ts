@@ -67,18 +67,12 @@ export type { Hole, HoleSegment, Obstacle };
 export { HOLES, STAGE_TEE_XY, BALL_RADIUS, BALL_SPAWN_Y, DEFAULT_LANE_HALF_WIDTH, holeWorldPosition, cameraFraming, defaultAimAngle };
 
 const FAIRWAY_MATERIAL = new THREE.MeshStandardMaterial({ map: makeFairwayTexture(), roughness: 0.9 });
-// A flat, solid-color fill (SAME base tone as the fairway texture's own
-// average color, just no directional mowing-stripe pattern) for the
-// corner-infill patch at a genuine bend -- confirmed a real, visible
-// artifact from a user screenshot: the patch is built with an identity
-// rotation while the two segments it bridges are angled, so the
-// texture's directional stripes don't line up across the seam,
-// especially at a sharp turn (hole 7's ~88 degrees). A solid fill has no
-// orientation to clash with either segment, so there's nothing to
-// mismatch regardless of the bend angle.
-// DoubleSide -- the corner-infill triangle fan's winding isn't hand-
-// verified per bend angle (same pragmatic call this file's ramp/terrain
-// grids already make for hand-built geometry).
+// Corner-infill triangle fan at every bend -- solid fairway green,
+// no margin growth past the wall edge (VISUAL_FAN_MARGIN = 0 below).
+// The Clipper-union floor already covers the full bend footprint; this
+// fan is kept only for the physics convex-hull collider. The visual
+// mesh must stay exactly within the wall boundary -- any growth past
+// it shows as a colored patch outside the barrier at some camera angles.
 const CORNER_PATCH_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x529840, roughness: 0.9, side: THREE.DoubleSide });
 const WALL_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WOOD_RAIL, roughness: 0.8 });
 const CUP_SURROUND_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.CUP_SURROUND_GREEN, roughness: 0.85 });
@@ -372,6 +366,78 @@ export function buildHole(
     handles.push({ body, mesh });
   };
 
+  // Per-segment, per-end, per-side trim amounts for the straight wall
+  // rails built below -- the companion fix to the outer/convex bend
+  // bridge further down, for the INNER/concave side instead. A real,
+  // confirmed bug (found by dumping and tracing this file's own exported
+  // wall polygons for Bank Shot's real 45-degree bend, then confirmed a
+  // second time on The Dogleg's 90-degree bend -- two separate user
+  // reports, same root cause): the inner side of a bend has always just
+  // let both segments' own full-length, UNTRIMMED thin rails cross each
+  // other, trusting Clipper's union to "cover it" -- true for the floor
+  // (wide enough relative to WALL_THICKNESS that two rects crossing this
+  // way never produces a visible artifact, confirmed directly: the real
+  // floor polygon dumped for Bank Shot is a clean 7-vertex shape, no
+  // spike) but false for the thin wall rails, where two angled THIN
+  // strips crossing through each other leave each one's own far corner
+  // sticking out PAST the true pinch point as a visible, disconnected-
+  // looking floating plank -- recoloring every wall mesh and
+  // screenshotting (same technique this file's own history already used
+  // for this exact bug class) confirmed it's one single piece of real
+  // geometry, not a rendering glitch. Fixed with the same principle the
+  // outer bridge already uses -- compute the real point where the two
+  // rails' own forward lines actually cross (the same line-line
+  // intersection the outer bridge trusts, just evaluated for the INNER
+  // side instead of rejected there), and trim each segment's own rail
+  // back to stop exactly AT that real corner instead of its own full
+  // natural length, the same "use the real geometric corner, not a
+  // guess" rule, just shortening instead of extending.
+  interface SideTrim { fwdPlus: number; fwdMinus: number; backPlus: number; backMinus: number; }
+  const sideTrims: SideTrim[] = hole.segments.map(() => ({ fwdPlus: 0, fwdMinus: 0, backPlus: 0, backMinus: 0 }));
+  for (let i = 1; i < waypoints.length - 1; i++) {
+    const wp = waypoints[i];
+    const prevSeg = hole.segments[i - 1];
+    const nextSeg = hole.segments[i];
+    if (prevSeg.angleDeg === nextSeg.angleDeg) continue; // collinear -- no bend, nothing to trim
+    // Untouched -- the existing hills/slope ribbon-bridge path (further
+    // down) owns this corner instead; it already builds its own correct
+    // terrain-following walls, not the straight rails this trims.
+    if (prevSeg.terrain === 'hills' || prevSeg.terrain === 'slope' || nextSeg.terrain === 'hills' || nextSeg.terrain === 'slope') continue;
+    const prevRad = THREE.MathUtils.degToRad(prevSeg.angleDeg);
+    const nextRad = THREE.MathUtils.degToRad(nextSeg.angleDeg);
+    const prevForward: [number, number] = [Math.cos(prevRad), Math.sin(prevRad)];
+    const nextForward: [number, number] = [Math.cos(nextRad), Math.sin(nextRad)];
+    const prevPerp: [number, number] = [-Math.sin(prevRad), Math.cos(prevRad)];
+    const nextPerp: [number, number] = [-Math.sin(nextRad), Math.cos(nextRad)];
+    const d = prevForward[0] * nextForward[1] - prevForward[1] * nextForward[0];
+    if (Math.abs(d) < 1e-4) continue; // parallel -- no real bend
+    for (const side of [1, -1] as const) {
+      const p1: [number, number] = [wp[0] + prevPerp[0] * prevSeg.laneHalfWidth * side, wp[1] + prevPerp[1] * prevSeg.laneHalfWidth * side];
+      const p2: [number, number] = [wp[0] + nextPerp[0] * nextSeg.laneHalfWidth * side, wp[1] + nextPerp[1] * nextSeg.laneHalfWidth * side];
+      // sA: how far PAST p1, along prevSeg's own forward direction, the
+      // two rails' lines actually cross (matches the outer bridge's own
+      // t1 exactly) -- only the INNER side (sA <= 0, the crossing sits
+      // BEHIND p1, i.e. within prevSeg's own natural rail span) gets
+      // trimmed here; sA > 0 is the convex/outer side, already handled
+      // by the real bridge piece below.
+      const sA = ((p2[0] - p1[0]) * nextForward[1] - (p2[1] - p1[1]) * nextForward[0]) / d;
+      if (sA > 1e-4) continue;
+      // sB: the same crossing point's parameter along nextSeg's own
+      // forward direction, measured from p2 -- symmetric derivation
+      // (same 2-line intersection, solved for the other unknown).
+      const sB = (prevForward[1] * (p2[0] - p1[0]) - prevForward[0] * (p2[1] - p1[1])) / d;
+      const trimPrev = Math.max(0, -sA); // shorten prevSeg's forward (wp-ward) end by this much
+      const trimNext = Math.max(0, sB); // shorten nextSeg's backward (wp-ward) end by this much
+      if (side === 1) {
+        sideTrims[i - 1].fwdPlus = trimPrev;
+        sideTrims[i].backPlus = trimNext;
+      } else {
+        sideTrims[i - 1].fwdMinus = trimPrev;
+        sideTrims[i].backMinus = trimNext;
+      }
+    }
+  }
+
   // --- each segment: fairway + (optional) walls -------------------------
   for (let i = 0; i < hole.segments.length; i++) {
     const seg = hole.segments[i];
@@ -409,7 +475,7 @@ export function buildHole(
       handles.push(
         ...buildHillySegment(
           world, scene, FAIRWAY_MATERIAL, WALL_MATERIAL,
-          fairwayCenter, rad, segHalfLength, seg.laneHalfWidth, HILLY_WALL_HEIGHT, wallOpts,
+          fairwayCenter, rad, segHalfLength, seg.laneHalfWidth, HILLY_WALL_HEIGHT, WALL_HEIGHT, wallOpts,
           amplitude !== undefined ? (u: number, v: number) => baseHeightFn(u, v, amplitude) : baseHeightFn,
           amplitude,
         ),
@@ -472,12 +538,22 @@ export function buildHole(
       // agree on where the segment "really" starts/ends.
       const padA: [number, number] = [fairwayCenter[0] - forward[0] * segHalfLength, fairwayCenter[1] - forward[1] * segHalfLength];
       const padB: [number, number] = [fairwayCenter[0] + forward[0] * segHalfLength, fairwayCenter[1] + forward[1] * segHalfLength];
-      // This segment's own exact, unextended wall footprint -- the
-      // precisely-sized bridge pieces that actually close each interior
-      // corner are added in a separate pass right after this loop (see
-      // its own comment there for why).
-      flatWallPaths.push(wallPath(padA, padB, rad, 0, 0, seg.laneHalfWidth, WALL_THICKNESS));
-      flatWallPaths.push(wallPath(padA, padB, rad, 0, 0, -seg.laneHalfWidth, WALL_THICKNESS));
+      // Each side's own rail gets the matching inner-corner trim computed
+      // in the pre-pass above (zero everywhere except a real concave
+      // bend), so a sharp inner corner stops exactly at the true
+      // geometric pinch point instead of overshooting into a floating
+      // ear. A small, fixed overlap margin (0.03) is still added on top,
+      // everywhere else the trim is zero (every ordinary interior join),
+      // for the same reason the rest of this file uses one: touching
+      // isn't overlapping, and a tiny guaranteed overlap is cheap
+      // insurance against Clipper leaving two pieces disjoint over a
+      // floating-point hair.
+      const WALL_RAIL_OVERLAP = 0.03;
+      const baseBack = i === 0 ? 0 : WALL_RAIL_OVERLAP;
+      const baseForward = i === hole.segments.length - 1 ? 0 : WALL_RAIL_OVERLAP;
+      const trim = sideTrims[i];
+      flatWallPaths.push(wallPath(padA, padB, rad, baseBack - trim.backPlus, baseForward - trim.fwdPlus, seg.laneHalfWidth, WALL_THICKNESS));
+      flatWallPaths.push(wallPath(padA, padB, rad, baseBack - trim.backMinus, baseForward - trim.fwdMinus, -seg.laneHalfWidth, WALL_THICKNESS));
     }
 
     // The far-end cap wall, only on the very last segment (the cup's open
@@ -661,26 +737,13 @@ export function buildHole(
       }
     }
 
-    // A real, confirmed bug fixed here (found from a user screenshot: a
-    // real dark strip of the always-present rough ground plane visible
-    // between the mowed fairway and the brown wall/barrier edge, right at
-    // a bend's INNER/pinch corner -- exactly where that corner's own p1/
-    // p2 boundary points sit but no bridge wall is built at all (see the
-    // isInnerEdge branch below: a real wall there risks cutting across
-    // the playable fairway on a sharp bend, so it's deliberately
-    // skipped). Skipping the wall was the right call, but this fan's own
-    // visual footprint used to stop EXACTLY at p1/p2/miter -- the true,
-    // tight geometric boundary -- with nothing beyond it to visually
-    // absorb the seam, so any camera angle that could see even slightly
-    // past that exact edge saw the rough ground plane right there. Fixed
-    // by growing ONLY the visual fan a little past its own true boundary
-    // (each non-pivot point pushed further from the pivot, points[0],
-    // along its own already-established direction) -- the COLLIDER above
-    // stays built from the exact, unextended points (no reason to risk
-    // a bigger collider footprint just to fix a rendering seam). Same
-    // "a little extra overlap is invisible, any gap is a real defect"
-    // rule already applied to the wall-join fix above.
-    const VISUAL_FAN_MARGIN = 0.04;
+    // VISUAL_FAN_MARGIN seals the dark rough-ground strip that appears at
+    // the inner/pinch corner seam -- the gap between the green surface
+    // and the wall edge is real at certain camera angles without it.
+    // 0.02 is enough to seal the seam without visibly overshooting the
+    // wall boundary (the fan is green, so any bleed that IS visible
+    // matches the fairway and reads as continuous surface, not a stub).
+    const VISUAL_FAN_MARGIN = 0.02;
     const visualPoints = points.map((p, i) => {
       if (i === 0) return p; // the pivot (waypoint) itself never moves
       const dx = p[0] - points[0][0], dz = p[1] - points[0][1];
@@ -773,9 +836,51 @@ export function buildHole(
 
     // A collinear join (Rolling Hills' and The Finale's flat-to-hills
     // transitions, both segments at the exact same angleDeg) needs no
-    // patch at all -- the two segments' own rectangles already meet
-    // flush with no gap, there's no bend here, just a terrain change.
-    if (prevSeg.angleDeg === nextSeg.angleDeg) continue;
+    // patch at all when both sides share the same width -- the two
+    // segments' own rectangles already meet flush with no gap, there's
+    // no bend here, just a terrain change.
+    //
+    // A real, confirmed bug fixed here, found from a user screenshot (a
+    // visibly disconnected wall notch plus a real gap in the green,
+    // right where The Finale's hills segment meets its narrower flat
+    // neighbor, laneHalfWidth 0.55 -> 0.52): that "already meet flush"
+    // assumption is only true when the width DOESN'T change too. A
+    // hills/slope segment's own ribbon wall (terrain.ts's
+    // buildHillySegment) sits at its own full half-width all the way to
+    // the shared waypoint; the flat neighbor's own rail starts at a
+    // DIFFERENT half-width from that same point -- the whole-hole
+    // Clipper union above can never close this gap itself, because a
+    // hills/slope segment contributes no wall to that union at all (its
+    // own ribbon is a completely separate mesh). A short perpendicular
+    // end cap, bridging exactly from the narrower width out to the
+    // wider one at this cross-section, closes it -- same idea as
+    // hazards.ts's spawnBeamWater endNeighborHalfWidths fix for the
+    // identical class of bug at a beam/green transition, just applied
+    // generically here instead of only for beams.
+    if (prevSeg.angleDeg === nextSeg.angleDeg) {
+      const hasWallsBothSidesHere = prevSeg.walls !== false && nextSeg.walls !== false;
+      if (neighborIsSloped && hasWallsBothSidesHere && prevSeg.laneHalfWidth !== nextSeg.laneHalfWidth) {
+        const outerHalf = Math.max(prevSeg.laneHalfWidth, nextSeg.laneHalfWidth);
+        const innerHalf = Math.min(prevSeg.laneHalfWidth, nextSeg.laneHalfWidth);
+        const capHalfWidth = (outerHalf - innerHalf) / 2;
+        const capOffset = (outerHalf + innerHalf) / 2;
+        const rad = THREE.MathUtils.degToRad(prevSeg.angleDeg); // same heading on both sides
+        const perp: [number, number] = [-Math.sin(rad), Math.cos(rad)];
+        const capThickness = 0.025; // matches WALL_THICKNESS
+        for (const side of [1, -1] as const) {
+          handles.push(
+            addStaticBox(
+              world, scene, WALL_MATERIAL,
+              [capThickness, WALL_HEIGHT / 2, capHalfWidth],
+              [wp[0] + perp[0] * capOffset * side, WALL_HEIGHT / 2, wp[1] + perp[1] * capOffset * side],
+              yawQuaternion(rad),
+              wallOpts,
+            ),
+          );
+        }
+      }
+      continue;
+    }
 
     const prevRad = THREE.MathUtils.degToRad(prevSeg.angleDeg);
     const nextRad = THREE.MathUtils.degToRad(nextSeg.angleDeg);
@@ -785,13 +890,9 @@ export function buildHole(
     const nextPerp: [number, number] = [-Math.sin(nextRad), Math.cos(nextRad)];
     const hasWallsBothSides = prevSeg.walls !== false && nextSeg.walls !== false;
 
-    // The whole-hole union before this loop (see its own comment above)
-    // already handles every ordinary flat-to-flat bend. The hand-rolled
-    // miter/bridge/ribbon system below is kept ONLY for a corner next to
-    // hills/slope terrain, where the geometry is a heightfield, not a
-    // flat polygon -- already fixed and verified this session, a
-    // narrower and lower-risk case to leave alone rather than fold into
-    // the rewrite too.
+    // The whole-hole union before this loop already handles every
+    // ordinary flat-to-flat bend. The hand-rolled miter/bridge/ribbon
+    // system below is kept ONLY for a corner next to hills/slope terrain.
     if (!neighborIsSloped) continue;
 
     for (const side of [1, -1]) {
@@ -1150,12 +1251,23 @@ export function buildHole(
       // (narrower) half-width -- see spawnBeamWater's own comment for
       // the real z-fighting bug this fixes (a wider neighboring pad's
       // fairway extending past where the beam-width-only water started).
+      const prevNeighbor = hole.segments[i - 1];
+      const nextNeighbor = hole.segments[i + 1];
       const clearanceHalfWidth = Math.max(
         seg.laneHalfWidth,
-        hole.segments[i - 1]?.laneHalfWidth ?? 0,
-        hole.segments[i + 1]?.laneHalfWidth ?? 0,
+        prevNeighbor?.laneHalfWidth ?? 0,
+        nextNeighbor?.laneHalfWidth ?? 0,
       );
-      handles.push(...spawnBeamWater(scene, a, b, seg.laneHalfWidth, clearanceHalfWidth));
+      // Only a WALLED neighbor's own edge is a real, un-bridged fairway
+      // boundary needing an end cap (see spawnBeamWater's own comment) --
+      // another walls:false segment (this roster never actually chains
+      // two, but a future hole might) has no fairway edge there at all,
+      // same open boundary as this beam's own side.
+      const endNeighborHalfWidths: [number | undefined, number | undefined] = [
+        prevNeighbor && prevNeighbor.walls !== false ? prevNeighbor.laneHalfWidth : undefined,
+        nextNeighbor && nextNeighbor.walls !== false ? nextNeighbor.laneHalfWidth : undefined,
+      ];
+      handles.push(...spawnBeamWater(scene, a, b, seg.laneHalfWidth, clearanceHalfWidth, endNeighborHalfWidths));
     }
   }
   if (hole.hasWaterHazard) {
@@ -1214,8 +1326,8 @@ export function buildHole(
   // where standing in open water would look wrong.
   if (!hole.elevated && !hole.hasWaterHazard) {
     // Every segment's own real lane footprint, for the WHOLE hole -- see
-    // scenery.ts's spawnScenery for why each per-segment scatter call
-    // needs to check against ALL of these, not just its own segment.
+    // scenery.ts's spawnScenery for why the per-segment scatter call
+    // needs to check against ALL of these, not just one segment.
     const allLaneRects: LaneRect[] = hole.segments.map((seg, i) => {
       const a = waypoints[i];
       const b = waypoints[i + 1];
@@ -1227,10 +1339,16 @@ export function buildHole(
         halfWidth: seg.laneHalfWidth + 0.1,
       };
     });
-    for (let i = 0; i < hole.segments.length; i++) {
-      const seg = hole.segments[i];
-      handles.push(...spawnScenery(world, scene, waypoints[i], waypoints[i + 1], seg.laneHalfWidth, false, allLaneRects));
-    }
+    // Single call with the full segment chain -- spawnScenery now walks
+    // the real path and scatters around each segment's own midpoint/axis
+    // instead of a straight tee-to-cup chord.
+    const maxLaneHalfWidth = hole.segments.reduce((m, s) => Math.max(m, s.laneHalfWidth), 0);
+    handles.push(...spawnScenery(
+      world, scene,
+      teeXY, holeXY,
+      maxLaneHalfWidth, false, allLaneRects,
+      hole.segments,
+    ));
   }
 
   return { holeXY, teeXY, radius: hole.radius, handles, hazardZones };

@@ -150,10 +150,12 @@ describe('the corner-infill floor fan skips its own collider next to a hills/slo
       nextSeg.terrain === 'hills' || nextSeg.terrain === 'slope';
   }
 
-  it("The Chicane's real bend next to its new slope segment is correctly flagged", () => {
-    const hole = HOLES.find((h) => h.name === 'The Chicane')!;
-    // Segment 1 is the sloped one -- both its joins (waypoints 1 and 2)
-    // must be flagged, exactly the two corners circled in the report.
+  it("a hills-adjacent bend in the roster is correctly flagged (Rolling Hills: flat→hills join)", () => {
+    const hole = HOLES.find((h) => h.name === 'Rolling Hills')!;
+    // Segment 1 is a hills segment sharing the same angle as seg0 --
+    // the join is collinear so the bend loop skips it, but the
+    // neighborIsSloped flag itself is still true (the skip is a separate
+    // angleDeg check, not part of this flag).
     expect(neighborIsSloped(hole.segments[0], hole.segments[1])).toBe(true);
     expect(neighborIsSloped(hole.segments[1], hole.segments[2])).toBe(true);
   });

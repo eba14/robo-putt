@@ -7,16 +7,33 @@ describe('HOLES roster', () => {
     expect(HOLES.length).toBe(9);
   });
 
-  // Direct user request: every hole's par tracks its difficulty tier
-  // exactly, uniformly (easy=3, medium=4, hard=5) -- see coursePath.ts's
-  // own HOLES roster comment for the full reasoning. Was
-  // [4,4,4,4,3,4,5,3,5] before this pass, which mismatched difficulty
-  // for holes 1 (easy, par 4) and 5 (medium, par 3).
-  it('every hole\'s par exactly matches its own difficulty tier (easy=3, medium=4, hard=5)', () => {
-    const expectedPar = { easy: 3, medium: 4, hard: 5 } as const;
+  // Rebalanced to a realistic 36-par round -- direct user request: no
+  // par-2 holes, exactly 2x par-3 / 5x par-4 / 2x par-5. Round total:
+  // 3+3+4+4+4+4+4+5+5 = 36 strokes.
+  it('every hole has a realistic par value (3–5)', () => {
+    const EXPECTED_PARS: Record<string, number> = {
+      'The Long Green': 3,
+      'Bank Shot': 4,
+      'The Chicane': 4,
+      'Rolling Hills': 4,
+      'Island Green': 4,
+      'The Gauntlet': 5,
+      'The Dogleg': 4,
+      'Balancing Act': 3,
+      'The Finale': 5,
+    };
     for (const hole of HOLES) {
-      expect(hole.par, `${hole.name} (${hole.difficulty})`).toBe(expectedPar[hole.difficulty]);
+      expect(hole.par, `${hole.name} par`).toBe(EXPECTED_PARS[hole.name]);
     }
+  });
+
+  it('round total par is 36, with exactly 2 par-3s, 5 par-4s, and 2 par-5s', () => {
+    const total = HOLES.reduce((sum, h) => sum + h.par, 0);
+    expect(total).toBe(36);
+    const countByPar = (par: number) => HOLES.filter((h) => h.par === par).length;
+    expect(countByPar(3)).toBe(2);
+    expect(countByPar(4)).toBe(5);
+    expect(countByPar(5)).toBe(2);
   });
 
   it('every hole has a unique name', () => {
@@ -90,22 +107,28 @@ describe('HOLES roster', () => {
     }
   });
 
-  it('par-5 holes are the two longest, par-3 holes are the two shortest (length scales with par tier)', () => {
+  it('hole lengths increase with par tier: par3 < par4 < par5', () => {
     const totalLength = (h: (typeof HOLES)[number]) => h.segments.reduce((sum, s) => sum + s.length, 0);
     const byPar = (par: number) => HOLES.filter((h) => h.par === par).map(totalLength);
-    const par5Lengths = byPar(5);
-    const par3Lengths = byPar(3);
-    const par4Lengths = byPar(4);
-    expect(Math.min(...par5Lengths)).toBeGreaterThan(Math.max(...par4Lengths));
-    expect(Math.max(...par3Lengths)).toBeLessThan(Math.min(...par4Lengths));
+    const par3 = byPar(3); const par4 = byPar(4); const par5 = byPar(5);
+    // Each tier's longest hole must be shorter than the next tier's shortest.
+    expect(Math.max(...par3)).toBeLessThan(Math.min(...par4));
+    expect(Math.max(...par4)).toBeLessThan(Math.min(...par5));
   });
 
   it('holes 1 and 2 are structurally distinct (not the same near-duplicate shape flagged before)', () => {
     const [hole1, hole2] = HOLES;
-    // hole 1: straight, no obstacles. hole 2: a real bend (2+ segments).
+    // hole 1: straight, one centered bunker as its only hazard (direct
+    // user request -- it used to have zero obstacles and could be aced by
+    // just aiming at the flag; a center bunker gives it one real decision
+    // without turning it into a second "one bend + sand" hole like #2).
+    // hole 2: a real bend (2+ segments) plus its own, differently-shaped
+    // hazard (an off-center bank wall, not a centered bunker).
     expect(hole1.segments.length).toBe(1);
     expect(hole2.segments.length).toBeGreaterThan(1);
-    expect(hole1.obstacles ?? []).toHaveLength(0);
+    expect(hole1.obstacles ?? []).toHaveLength(1);
+    expect(hole1.obstacles![0].shape).toBe('sand');
+    expect(hole1.obstacles![0].lateralOffset ?? 0).toBe(0); // centered, not off to a side
   });
 
   it('the holes designed around a bend (Bank Shot, Chicane, Island Green, The Gauntlet, Dogleg, Finale) actually bend', () => {
@@ -122,12 +145,18 @@ describe('HOLES roster', () => {
     }
   });
 
-  it('Rolling Hills and Balancing Act are deliberately straight despite having multiple segments', () => {
-    for (const name of ['Rolling Hills', 'Balancing Act']) {
-      const hole = HOLES.find((h) => h.name === name)!;
-      const distinctAngles = new Set(hole.segments.map((s) => s.angleDeg));
-      expect(distinctAngles.size).toBe(1);
-    }
+  it('Balancing Act is deliberately straight despite having multiple segments (beam-crossing layout requires a shared axis)', () => {
+    // Simplified to a single beam crossing, narrower overall, as a par 3
+    // -- direct user feedback that the multi-beam versions tried earlier
+    // this session (2 beams at par 4, then 3 at par 5) didn't fit a
+    // leaner hole as well as one clean, precise crossing does. Every
+    // beam segment (walls:false) must still share the same heading,
+    // that's what makes it a continuous crossing regardless of count.
+    const hole = HOLES.find((h) => h.name === 'Balancing Act')!;
+    const beamSegs = hole.segments.filter((s) => s.walls === false);
+    expect(beamSegs.length).toBe(1);
+    const distinctBeamAngles = new Set(beamSegs.map((s) => s.angleDeg));
+    expect(distinctBeamAngles.size).toBe(1);
   });
 });
 
@@ -239,8 +268,8 @@ describe('resolvePathFraction', () => {
   it('a mid-fraction on a bent hole lands on one of its actual segments, not the straight-line chord', () => {
     const hole = HOLES[6]; // The Dogleg -- a sharp bend, chord != path
     const { angleRad } = resolvePathFraction(hole.segments, STAGE_TEE_XY, 0.25);
-    // 0.25 of the total path (5.4m) is 1.35m in -- still within segment 0
-    // (2.7m long), so the resolved angle must match segment 0's own
+    // 0.25 of the total path (5.2m) is 1.3m in -- still within segment 0
+    // (2.0m long), so the resolved angle must match segment 0's own
     // heading (0 degrees), not some blended chord angle.
     expect(angleRad).toBeCloseTo(0, 6);
   });

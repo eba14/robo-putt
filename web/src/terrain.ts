@@ -159,6 +159,18 @@ export function buildHillySegment(
   halfLength: number,
   halfWidth: number,
   wallHeight: number,
+  // The ordinary flat-segment wall height (course.ts's WALL_HEIGHT) --
+  // see the per-sample wallHeightAt() below for why this is needed now:
+  // a real, confirmed bug (found from a user screenshot: a visible step
+  // in the wall's own height right where a hills/slope segment meets its
+  // flat neighbor, reading as "disconnected barriers") traced to this
+  // function always using the single constant `wallHeight` (0.3, tall
+  // enough to contain a full-speed launch off the hill's own peak, see
+  // this file's own WALL_HEIGHT-vs-HILLY_WALL_HEIGHT history) the WHOLE
+  // length of the segment, with no taper at all down to the flat
+  // neighbor's own much shorter wall (0.1) -- even though the terrain
+  // HEIGHT already tapers smoothly to flat at both ends by construction.
+  flatWallHeight: number,
   wallOpts: { friction: number; restitution: number },
   heightFn: (u: number, v: number) => number = bumpHeight,
   // The actual peak height `heightFn` can produce -- defaults to the
@@ -173,6 +185,18 @@ export function buildHillySegment(
 ): CleanupHandle[] {
   const handles: CleanupHandle[] = [];
   const rotation = yawQuaternion(angleRad);
+
+  // The actual fix: blend from flatWallHeight (at the segment's own ends,
+  // where heightFn is already 0 by construction) up to the full wallHeight
+  // at the local terrain peak, using the exact same normalized ratio the
+  // vertex-color tint above already computes (h/peakAmplitude, in [0,1])
+  // -- reusing that ratio means this is automatically 0 at both ends for
+  // ANY heightFn (bumpHeight, slopeHeight, or a future one), not a second
+  // hand-tuned taper that could disagree with the terrain's own.
+  const wallHeightAt = (u: number, v: number): number => {
+    const t = Math.max(0, Math.min(1, heightFn(u, v) / peakAmplitude));
+    return flatWallHeight + (wallHeight - flatWallHeight) * t;
+  };
 
   // --- collider: a genuine heightfield, not a box ----------------------
   // Rapier's 3D heightfield takes (nrows, ncols, heights, scale). The
@@ -448,14 +472,20 @@ export function buildHillySegment(
 
       const wx = center[0] + forward[0] * alongCenter + perp[0] * halfWidth * side;
       const wz = center[1] + forward[1] * alongCenter + perp[1] * halfWidth * side;
+      // Local, tapered height (see wallHeightAt's own comment) -- NOT the
+      // flat constant `wallHeight`, so this piece's own collider actually
+      // shrinks toward flatWallHeight near the segment's own ends instead
+      // of standing the full hilly height right up to the flat neighbor's
+      // much shorter wall.
+      const localWallHeight = wallHeightAt(u, v);
       // Collider only, no mesh -- see this call's own comment further
       // down for why the visual is a single smooth ribbon instead of one
       // mesh per sample.
       handles.push({
         body: addStaticBoxColliderOnly(
           world,
-          [pieceHalfLen, wallHeight / 2, 0.025],
-          [wx, localHeight + wallHeight / 2, wz],
+          [pieceHalfLen, localWallHeight / 2, 0.025],
+          [wx, localHeight + localWallHeight / 2, wz],
           { x: pieceQuat.x, y: pieceQuat.y, z: pieceQuat.z, w: pieceQuat.w }, wallOpts,
         ),
         mesh: new THREE.Object3D(),
@@ -494,7 +524,7 @@ export function buildHillySegment(
       const along = u * halfLength;
       const h0 = heightFn(u, v);
       const bottomY = FAIRWAY_TOP_Y + h0;
-      const topY = bottomY + wallHeight;
+      const topY = bottomY + wallHeightAt(u, v);
       const innerLat = halfWidth - halfThickness;
       const outerLat = halfWidth + halfThickness;
       const ix = center[0] + forward[0] * along + perp[0] * innerLat * side;

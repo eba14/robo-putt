@@ -288,7 +288,6 @@ export class RoundController {
       const best = this.scoreData.holes[this.hole.name] ?? null;
       this.hud.setHeader(
         `Hole ${this.holeIndex + 1}/${HOLES.length}: ${this.hole.name}`,
-        this.hole.difficulty,
         this.hole.par,
         this.strokes,
         elapsed,
@@ -374,7 +373,7 @@ export class RoundController {
   private enterHoleIntro() {
     this.phase = 'intro';
     this.introElapsed = 0;
-    this.hud.showHoleIntro(this.holeIndex + 1, HOLES.length, this.hole.name, this.hole.difficulty, this.hole.par);
+    this.hud.showHoleIntro(this.holeIndex + 1, HOLES.length, this.hole.name, this.hole.par);
   }
 
   /** M7's per-hole intro card -- a brief pause (or a keypress to skip it)
@@ -412,6 +411,7 @@ export class RoundController {
   }
 
   private updateAim(dt: number) {
+    if (this.checkBallDisturbedDuringStance()) return;
     if (isHeld('ArrowLeft')) this.aimOffset += AIM_RATE * dt;
     if (isHeld('ArrowRight')) this.aimOffset -= AIM_RATE * dt;
     this.aimOffset = wrapAngle(this.aimOffset); // wrapped, not clamped -- full 360 degrees, same as game.py
@@ -456,6 +456,7 @@ export class RoundController {
   }
 
   private updatePower(dt: number) {
+    if (this.checkBallDisturbedDuringStance()) return;
     const upHeld = isHeld('ArrowUp');
     const downHeld = isHeld('ArrowDown');
     this.powerHeldTime = upHeld || downHeld ? this.powerHeldTime + dt : 0;
@@ -663,7 +664,78 @@ export class RoundController {
     this.moveToQuat.copy(target.quaternion);
   }
 
+  // A real, confirmed bug fixed here, found via direct user report: once
+  // the ball is confirmed at rest, this.ballXY is a fixed SNAPSHOT --
+  // every later phase ('moving' glides the robot there, 'aim'/'power'
+  // position the stance and compute the aim angle from it) trusts that
+  // snapshot as permanent truth. Nothing ever re-checked whether the
+  // ball was STILL there. A world hazard that keeps moving after the
+  // ball settles (a windmill blade sweeping back through, most
+  // concretely) can knock the ball somewhere else entirely while the
+  // robot is still gliding toward, or already standing at, the stale
+  // spot -- the next putt would then swing from empty space, or apply
+  // its impulse to a ball that's no longer anywhere near where the
+  // robot/aim line/HUD all still think it is. Called from every phase
+  // between a confirmed settle and the next actual swing ('moving',
+  // 'aim', 'power') -- if the ball has either started moving again or
+  // physically drifted from the snapshot, bails back to 'settling' so
+  // the real wait-for-rest logic (updateSettling) runs again against
+  // wherever the ball actually is now, and `enterMoving` gets called a
+  // second time with the real, current position once it re-settles.
+  // Deliberately NOT checked during 'swinging' -- that animation is
+  // already committed and brief; see this method's own history for why.
+  //
+  // A real, confirmed bug fixed here, found by the e2e round test (not
+  // guessed): the first version of this check compared against
+  // REST_SPEED_THRESHOLD (0.05), the STRICT "looks stopped" threshold --
+  // but updateSettling's own SETTLE_TIMEOUT escape hatch (see its own
+  // comment) deliberately calls enterMoving once a shot has merely
+  // dropped under SETTLE_TIMEOUT_SPEED (0.5), BECAUSE the damping
+  // model's exponential tail means 0.05 isn't always reached in any
+  // reasonable time. The instant that escape-hatch ball (genuinely
+  // between 0.05 and 0.5, nothing wrong with it) reached 'moving', this
+  // check saw speed > 0.05 and treated normal residual decay as a fresh
+  // disturbance -- bouncing straight back to 'settling', which hits the
+  // SAME timeout and sends it right back, forever. Confirmed directly:
+  // the full-round e2e test hung for 18+ minutes and never finished a
+  // single hole once this shipped. Fixed by matching updateSettling's
+  // OWN sanity bound (SETTLE_TIMEOUT_SPEED) instead of inventing a
+  // stricter one that conflicts with it -- only a speed genuinely above
+  // what updateSettling itself already accepts as "settled enough" counts
+  // as a real disturbance.
+  //
+  // A second real bug avoided here (caught on re-review before shipping,
+  // not just the first fix): a position-drift check was tried alongside
+  // the speed check, on the theory that a ball could get relocated
+  // without ever showing a high instantaneous speed. But this engine
+  // never moves anything WITHOUT imparting velocity -- and the same
+  // escape-hatch ball above can legitimately coast at just under
+  // SETTLE_TIMEOUT_SPEED for an unbounded time while the player takes
+  // their time aiming, drifting arbitrarily far given enough of it. No
+  // FIXED distance threshold is safe against that -- it's the exact
+  // same "strict threshold the exponential tail eventually violates"
+  // trap the speed-only fix above was written to avoid, just relocated
+  // to a different variable. Speed alone is the correct, sufficient
+  // signal: anything that actually re-disturbs the ball imparts real
+  // velocity, which this already catches.
+  private checkBallDisturbedDuringStance(): boolean {
+    const speed = ballSpeed(this.ball.body);
+    if (speed <= SETTLE_TIMEOUT_SPEED) return false;
+
+    this.phase = 'settling';
+    this.settlingElapsed = 0;
+    this.restElapsed = 0;
+    this.hasMoved = true; // already in motion again -- updateSettling's own !hasMoved guard must not bail early
+    this.prevBallXZ = null;
+    this.aimVisuals.hideAll();
+    this.aimDial.hide();
+    this.hud.clearPrompt();
+    this.hud.clearPower();
+    return true;
+  }
+
   private updateMoving(dt: number) {
+    if (this.checkBallDisturbedDuringStance()) return;
     this.moveElapsed += dt;
     const t = smoothstep(Math.min(this.moveElapsed / MOVE_DURATION, 1));
     this.robot.position.lerpVectors(this.moveFromPos, this.moveToPos, t);

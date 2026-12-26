@@ -31,6 +31,10 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { MTLLoader } from 'three/examples/jsm/loaders/MTLLoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import URDFLoader from 'urdf-loader';
 import type { URDFRobot } from 'urdf-loader';
 
@@ -48,6 +52,41 @@ import { spawnBackgroundLake, spawnMountains, spawnShoreline, GROUND_HALF_EXTENT
 import { AudioManager } from './audio';
 
 import './style.css';
+
+// A real, confirmed gap: this file's startup is one long chain of
+// top-level awaits (RAPIER's wasm init, audio file loads, the URDF robot
+// model fetch, further down) with no try/catch anywhere and no global
+// error listener -- so ANY failure partway through (a blocked/failed
+// network request, a WebAssembly init failure, a WebGL context creation
+// failure, anything) left a user looking at a plain black page with
+// zero on-screen indication anything had gone wrong, recoverable only by
+// opening DevTools -- not an option in every environment (some are
+// locked down, e.g. F12 disabled by policy). Registered here, before any
+// of THIS file's own later code (the only code in the startup chain that
+// actually does risky work -- RAPIER init, loads, the render loop) gets
+// a chance to run, so any failure instead paints a real, readable error
+// box directly into the page.
+function showFatalError(label: string, detail: string) {
+  if (document.getElementById('fatal-error-box')) return; // only show the first one
+  const box = document.createElement('div');
+  box.id = 'fatal-error-box';
+  box.style.cssText = [
+    'position:fixed', 'inset:0', 'z-index:99999', 'background:#1a0000', 'color:#ffdede',
+    'font-family:monospace', 'font-size:14px', 'line-height:1.5', 'padding:32px',
+    'overflow:auto', 'white-space:pre-wrap', 'box-sizing:border-box',
+  ].join(';');
+  box.innerHTML = `<h1 style="color:#ff6b6b;font-size:20px;margin:0 0 16px">Robo-Putt failed to start</h1>`
+    + `<div style="margin-bottom:12px"><b>${label}</b></div>`
+    + `<div>${detail.replace(/</g, '&lt;')}</div>`;
+  document.body.appendChild(box);
+}
+window.addEventListener('error', (e) => {
+  showFatalError('Uncaught error', e.error?.stack || e.message || String(e));
+});
+window.addEventListener('unhandledrejection', (e) => {
+  const reason = e.reason as { stack?: string; message?: string } | undefined;
+  showFatalError('Unhandled promise rejection', reason?.stack || reason?.message || String(reason));
+});
 
 const app = document.getElementById('app')!;
 
@@ -144,6 +183,24 @@ const cameraHint = document.createElement('div');
 cameraHint.id = 'camera-hint';
 cameraHint.textContent = 'Drag to orbit · Scroll to zoom · Right-drag to pan';
 app.appendChild(cameraHint);
+
+// --- post-processing -------------------------------------------------
+// Anti-aliasing only -- no bloom. A direct user request after seeing it
+// in practice: bloom's own glow on bright surfaces (the robot's white
+// shell especially) read as unwanted extra brightness/glare, not
+// "polish" -- removed rather than re-tuned again, since guessing at a
+// stylistic look nobody confirmed is exactly what caused this in the
+// first place. The renderer's own antialias:true only covers its DIRECT
+// render target -- routing through an EffectComposer still needs its own
+// AA pass (SMAAPass) once anything is routed through it, so this stays
+// even with bloom gone. OutputPass is required last in the chain -- it's
+// what actually applies the renderer's own toneMapping/outputColorSpace
+// to the composer's result; without it the scene looks washed out/flat,
+// silently undoing main.ts's own tone-mapping setup above.
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new SMAAPass());
+composer.addPass(new OutputPass());
 
 // --- lighting ------------------------------------------------------
 // Two real, dynamic light sources -- a shadow-casting "sun" plus a sky/
@@ -436,6 +493,7 @@ window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
 });
 
 let lastTime = performance.now();
@@ -476,6 +534,6 @@ function animate() {
   backgroundLakeMaterial.uniforms.uTime.value += delta;
 
   controls.update();
-  renderer.render(scene, camera);
+  composer.render();
 }
 animate();

@@ -125,16 +125,32 @@ export function isSunk(
 }
 
 // --- sand (M6) --------------------------------------------------------
-// Direct port of ball.py's apply_sand_effect: edge-triggered (same
-// pattern as this project's wall-bank checks elsewhere), raises
-// friction/damping on entry, restores on exit. Ratio scaled to this
-// project's already-higher Rapier baseline rather than copied verbatim
-// from ball.py's Bullet numbers (0.12 -> 0.6 there is 5x; applied to
-// BALL_LINEAR_DAMPING=1.5 here that's ~7.5) -- same "port the design,
-// re-derive the numbers for this engine" rule BALL_LINEAR_DAMPING itself
-// was established under back in M2.
-const SAND_FRICTION = 0.6;
-const SAND_LINEAR_DAMPING = 7.5;
+// Direct user feedback: the original ongoing friction/damping bump alone
+// (ported from ball.py's apply_sand_effect, just rescaled for this
+// engine's higher baseline damping) reads as "the ball rolls a bit
+// slower," not "the ball just plowed into sand" -- a real bunker's own
+// loose surface absorbs a real CHUNK of the ball's momentum the instant
+// it arrives, on top of dragging out whatever's left afterward. Two
+// separate effects now, not one:
+//  1. An immediate one-time velocity CUT exactly on entry (edge-
+//     triggered, same pattern as before) -- the "thud" moment, scaled by
+//     how fast the ball was actually going (a slow trickle into the trap
+//     only loses a little more roll-out, a hard-hit shot loses a real,
+//     visible chunk of its speed right at the edge, not a smooth fade).
+//  2. A stronger ongoing friction/damping than before for whatever
+//     speed remains, so a ball that still has some momentum left after
+//     the entry cut keeps bleeding speed fast rather than gliding across
+//     the trap on residual damping alone.
+const SAND_FRICTION = 0.8;
+const SAND_LINEAR_DAMPING = 12;
+// Entry speed cut: higher incoming speed loses a bigger fraction (a slow
+// trickle barely notices the cut; a hard-hit shot loses close to half its
+// speed outright), capped so it's never a near-total stop regardless of
+// how fast the ball was going -- the ongoing drag above still has real
+// work left to do afterward, this is just the initial "hit" of arriving.
+const SAND_ENTRY_SPEED_FOR_MAX_CUT = 3.0; // m/s -- speed at which the cut saturates
+const SAND_ENTRY_MIN_CUT = 0.15; // fraction lost even at a near-stationary entry
+const SAND_ENTRY_MAX_CUT = 0.5; // fraction lost at/above SAND_ENTRY_SPEED_FOR_MAX_CUT
 
 export function applySandEffect(
   ball: Ball,
@@ -147,6 +163,11 @@ export function applySandEffect(
   if (isInSand && !wasInSand) {
     ball.collider.setFriction(SAND_FRICTION);
     ball.body.setLinearDamping(SAND_LINEAR_DAMPING);
+    const v = ball.body.linvel();
+    const speed = Math.hypot(v.x, v.z);
+    const t = Math.max(0, Math.min(1, speed / SAND_ENTRY_SPEED_FOR_MAX_CUT));
+    const cutFraction = SAND_ENTRY_MIN_CUT + (SAND_ENTRY_MAX_CUT - SAND_ENTRY_MIN_CUT) * t;
+    ball.body.setLinvel({ x: v.x * (1 - cutFraction), y: v.y, z: v.z * (1 - cutFraction) }, true);
   } else if (wasInSand && !isInSand) {
     ball.collider.setFriction(BALL_FRICTION);
     ball.body.setLinearDamping(BALL_LINEAR_DAMPING);

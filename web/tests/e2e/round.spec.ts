@@ -6,7 +6,21 @@
 import { test, expect } from '@playwright/test';
 
 test('a full round plays through all 9 holes with zero console errors', async ({ page }) => {
-  test.setTimeout(20 * 60 * 1000); // a full round of real strokes genuinely takes several minutes
+  // Direct, confirmed finding (not guessed): this test always confirms the
+  // default straight aim with zero steering, by design, for a stable,
+  // deterministic run -- on a hole with a real bend that reliably never
+  // sinks the ball, burning through the full MAX_STROKES (10) before the
+  // game gives up and advances. A diagnostic run (logging every header/
+  // prompt change in real time) confirmed the game itself is NOT stuck --
+  // strokes climb steadily, MAX_STROKES give-up fires and advances holes
+  // correctly, zero console errors throughout -- this budget was just
+  // calibrated against an earlier, easier roster where most holes sank in
+  // a stroke or two even without steering. The roster-wide difficulty
+  // pass (more real bends, by direct user request after "too easy")
+  // means most holes now hit the full 10-stroke give-up path every time,
+  // which this test's own timing has to budget for honestly rather than
+  // assume away.
+  test.setTimeout(28 * 60 * 1000);
 
   const errors: string[] = [];
   page.on('pageerror', (err) => errors.push(String(err)));
@@ -23,7 +37,11 @@ test('a full round plays through all 9 holes with zero console errors', async ({
   const summaryEl = page.locator('#round-summary');
 
   const seenHeaders = new Set<string>();
-  const deadline = Date.now() + 18 * 60 * 1000;
+  // See this test's own setTimeout comment -- raised alongside it for the
+  // same reason, with real headroom below the 28-minute outer timeout so
+  // the summary-visible assertion below still gets its own few seconds to
+  // run after this loop exits normally rather than via the outer timeout.
+  const deadline = Date.now() + 26 * 60 * 1000;
 
   while (Date.now() < deadline) {
     if (await summaryEl.isVisible().catch(() => false)) break;

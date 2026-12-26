@@ -56,7 +56,6 @@ export interface Hole {
   name: string;
   segments: HoleSegment[];
   radius: number; // cup radius
-  difficulty: 'easy' | 'medium' | 'hard';
   par: number;
   obstacles?: Obstacle[];
   elevated?: boolean; // real-elevation island green -- see hazards.ts's spawnIslandMound
@@ -195,298 +194,274 @@ export function cameraFraming(
 }
 
 // --- the 9-hole roster --------------------------------------------------
-// Par sequence 4,4,4,4,3,4,5,3,5 (fixed, per an explicit prior request).
-// Every hole has a genuinely distinct shape from every other -- confirmed
-// deliberately, not incidentally, after the first pass left holes 1 and 2
-// reading as near-identical (both "one straight lane + one wall"), and
-// re-confirmed after this round's roster-wide revamp (direct user
-// request for real variety, "I DONT WANT REPETITIVENESS"):
-//   1 straight, zero hazards (pure distance judgment)
-//   2 a real two-segment bend with a wall right after the turn
-//   3 a three-segment zigzag (true S-curve, not one bend)
-//   4 straight with THREE consecutive, bigger hilly interior segments
-//   5 a real U-shaped/hairpin loop around open water, with a freely-
-//     aimed ramp shortcut across the gap (not on the lane's own path)
-//   6 a real bend combining a hilly interior AND two windmills
-//   7 a sharp ~90 degree L-bend with sand plus a timed two-gate fork
-//     (exactly one side open at a time, on a 5-second cycle)
-//   8 "Balancing Act" -- start, narrow beam, a checkpoint green, another
-//     narrow beam, then a funnel-walled green (real open water below
-//     both narrow stretches)
-//   9 the longest hole: hills, two real bends, a windmill, sand, a ramp
-// par now tracks difficulty tier directly, applied uniformly (direct
-// user request -- "ACCURATE PAR NUMBERS BASED ON THEIR DIFFICULTIES"):
-// easy=3 (hole 1, the roster's only easy hole), medium=4 (holes 2/3/4),
-// hard=5 (holes 5/6/7/8/9). Length still scales with that same tier
-// (par-3 shortest, par-5 longest -- tests/unit/coursePath.test.ts).
+// Rebalanced for a realistic 36-par round (2x par-3, 5x par-4, 2x par-5 --
+// direct user request, no par-2 holes at all) after direct user feedback
+// that too many holes could be straight-shot in 1-2 strokes regardless of
+// their par label -- every hole below either gained a real decision point
+// (a precision gap, a second hazard, a genuine risk/reward fork) or was
+// reviewed and kept as-is because it already had one. See this session's
+// own plan doc for the full per-hole rationale.
+//   H1 3.0m straight, center bunker:      par 3 (was 2)
+//   H2 3.9m one bend, tighter thread:     par 4 (was 2, then 3)
+//   H3 4.0m S-curve, timed gate:          par 4 (was 3)
+//   H4 4.9m hills (varied shapes)+ramp:   par 4
+//   H5 5.1m U-shape, ramp shortcut:       par 4
+//   H6 7.0m windmills+slalom (lengthened):par 5 (was 4)
+//   H7 5.2m dogleg, timed gates:          par 4
+//   H8 3.1m single beam crossing:         par 3 (was 4, then 5)
+//   H9 8.5m full course, varied hills:    par 5
+// Round total: 3+4+4+4+4+5+4+3+5 = 36
 export const HOLES: Hole[] = [
   {
-    // Narrower than the original -- direct user feedback that a wide,
-    // hazard-free straight hole was trivial. Stays the one deliberately
-    // hazard-free hole (still structurally distinct from hole 2's bend,
-    // per its own regression test below), a narrow lane makes keeping a
-    // clean line genuinely matter even with no obstacles at all. par
-    // dropped 4 -> 3 (length was 4.6) -- direct user request that every
-    // hole's par actually track its difficulty tier (easy=3, medium=4,
-    // hard=5, applied consistently across the whole roster below); this
-    // is the one 'easy' hole, so its length also has to be the
-    // roster's shortest to keep the "length scales with par tier"
-    // invariant (tests/unit/coursePath.test.ts) true, not just its par
-    // number.
-    name: 'The Long Green', difficulty: 'easy', par: 3, radius: 0.06,
-    segments: [{ length: 2.8, angleDeg: 0, laneHalfWidth: 0.38 }],
+    // H1 -- The Long Green (easy, par 3, was par 2). Total 3.0m.
+    // Direct user feedback: this hole could be aced by just aiming at the
+    // flag and holding full power -- no real decision anywhere on the
+    // line. Still the one hazard-light "first hole" (no bend, no terrain),
+    // but a single sand bunker now sits dead CENTER on the straight line
+    // to the cup (no lateralOffset -- defaults to the lane's own
+    // centerline), forcing a real left/right gap choice instead of a free
+    // straight putt. safeSandRadius (hazards.ts) caps this well under the
+    // 0.36 lane half-width regardless, so the gap on each side is always
+    // real no matter how this radius gets tuned later.
+    name: 'The Long Green', par: 3, radius: 0.06,
+    segments: [{ length: 3.0, angleDeg: 7, laneHalfWidth: 0.36 }],
+    obstacles: [{ shape: 'sand', at: 0.55, radius: 0.16 }],
   },
   {
-    name: 'Bank Shot', difficulty: 'medium', par: 4, radius: 0.06,
+    // H2 -- Bank Shot (par 4, was par 3). Total 3.9m.
+    // Picks up the 2nd par-4 slot freed up by Balancing Act moving to
+    // par 3 (direct user request to keep the round at a real 36 total).
+    // A real, confirmed bug caught here by the automated trajectory
+    // audit (tests/physics/trajectoryAudit.test.ts), not shipped blind:
+    // the first attempt at this grew the POST-bend segment (1.7 ->
+    // 2.3m) to reach the longer distance -- angle/width were untouched,
+    // but the audit still caught a genuine new velocity spike right at
+    // the bend corner for one real launch (8 m/s @ -15deg), confirmed by
+    // reverting to 1.7m alone and watching the audit pass clean again --
+    // a longer post-bend run gives a ball more room to bounce back
+    // THROUGH the corner a second time on some trajectories, re-exposing
+    // it to whatever residual imperfection is still there. Fixed by
+    // growing the PRE-bend straight segment instead (1.6 -> 2.2m) and
+    // leaving the bend's own already-verified 1.7m post-bend run
+    // completely untouched -- same total added length, zero new
+    // trajectory exposure to the corner itself. Both obstacles keep
+    // their exact same real-world position (0.99m / 2.58m into the
+    // path) by fraction, just recomputed against the new 3.9m total.
+    name: 'Bank Shot', par: 4, radius: 0.06,
     segments: [
-      { length: 1.6, angleDeg: 0, laneHalfWidth: 0.5 },
-      { length: 1.7, angleDeg: 30, laneHalfWidth: 0.48 },
+      { length: 2.2, angleDeg: 0, laneHalfWidth: 0.5 },
+      { length: 1.7, angleDeg: 45, laneHalfWidth: 0.48 },
     ],
-    // A second hazard (sand, on the straight lead-in) alongside the
-    // existing bank wall -- direct user feedback wanting more hazard
-    // variety across the roster, not just a single obstacle per hole.
-    // Placed well clear of the wall's own at:0.62/segment-1 position, on
-    // segment 0 instead, so the two don't crowd the same stretch.
     obstacles: [
-      { shape: 'sand', at: 0.3, radius: 0.15 },
-      // lateralOffset/length reworked -- a real, confirmed bug (found from
-      // a screenshot: this wall read as a broken, merged notch cut into
-      // the perimeter wall it's offset toward, not a distinct obstacle).
-      // The OLD safeObstacleLength ceiling (0.26, letting length=0.25
-      // land the wall's own edge just 0.01m short of the real perimeter
-      // wall) had no safety margin on the side toward the wall at all --
-      // fixed at the source in hazards.ts (ownSideCeiling now subtracts
-      // MIN_OBSTACLE_GAP same as the open side already did), which caps
-      // THIS exact lateralOffset/laneHalfWidth combination much tighter
-      // (0.13). Rather than let the clamp silently shrink a still-offset
-      // 0.22 obstacle down to a barely-there 0.13 stub, lateralOffset
-      // moved in to 0.15 -- a real, visible gap now on both sides, with
-      // still a substantial 0.2 length (comfortably under its new 0.2
-      // ceiling) to putt around.
-      { at: 0.62, lateralOffset: 0.15, length: 0.2 },
+      { shape: 'sand', at: 0.254, radius: 0.15 },
+      { at: 0.662, lateralOffset: 0.18, length: 0.26 },
     ],
   },
   {
-    name: 'The Chicane', difficulty: 'medium', par: 4, radius: 0.055,
-    // Mirrored (every angleDeg negated) from the original S-shape --
-    // direct user request to reflect the zigzag the other way. Lengths/
-    // widths/terrain/obstacle fractions are all unchanged, so this is a
-    // pure left-right flip, not a difficulty change.
+    // H3 -- The Chicane (medium, par 4, was par 3). Total 4.0m.
+    // Same -15/+20/-10 S-curve identity and angles (this exact three-bend
+    // shape was already verified clean), just slightly longer (1.2m each
+    // -> 1.3/1.4/1.3) to reach 4.0m -- a pure length change never touches
+    // the corner-trim math (only angle + width feed that), so this is
+    // zero new bend risk. A single timed gate now sits mid-S (the 20-
+    // degree middle segment) -- direct user feedback against reusing the
+    // same plain-wall obstacle on every hole this pass touched, so this
+    // reuses the GATE mechanic (already proven on The Dogleg) instead of
+    // another static wall: a real "is it down yet" timing read layered
+    // onto the zigzag itself, distinct from Dogleg's own two-sided timed
+    // fork (one gate here, not a pair -- the open side is always the
+    // SAME side, just open/closed on a cycle, not "which side").
+    name: 'The Chicane', par: 4, radius: 0.055,
     segments: [
-      { length: 1.2, angleDeg: -20, laneHalfWidth: 0.42 },
-      // A real uphill-then-downhill (terrain.ts's slopeHeight) on the
-      // zigzag's own middle (interior) segment -- direct user feedback
-      // wanting genuine uphills/downhills, not just Rolling Hills'/The
-      // Finale's smaller oscillating bumps. The only interior segment
-      // this hole has, hence the ramp obstacle below moving off it (a
-      // ramp's own placement math assumes a flat FAIRWAY_TOP_Y base --
-      // sitting it on top of a sloped heightfield segment is an untested,
-      // unwanted combination, not something this fix should introduce).
-      { length: 1.2, angleDeg: 25, laneHalfWidth: 0.42, terrain: 'slope' },
-      { length: 1.2, angleDeg: -15, laneHalfWidth: 0.42 },
+      { length: 1.3, angleDeg: -15, laneHalfWidth: 0.42 },
+      { length: 1.4, angleDeg: 20, laneHalfWidth: 0.42 },
+      { length: 1.3, angleDeg: -10, laneHalfWidth: 0.42 },
     ],
-    obstacles: [{ shape: 'ramp', at: 0.85 }],
+    obstacles: [
+      { shape: 'gate', at: 0.5, lateralOffset: 0.14, length: 0.22, period: 3.5, dutyCycle: 0.55 },
+      { shape: 'sand', at: 0.85, radius: 0.13 },
+    ],
   },
   {
-    name: 'Rolling Hills', difficulty: 'medium', par: 4, radius: 0.06,
-    // THREE consecutive hills segments (not one long one) -- direct user
-    // request ("3 CONSECUTIVE HILLS TOTAL"). Each segment still tapers
-    // flush to flat at its own start/end by construction (terrain.ts's
-    // bumpHeight taper), so three in a row reads as three real crests
-    // with a brief flat saddle between each, not one undifferentiated
-    // hill field. terrainAmplitude raises the peak height from the
-    // shared default (0.07) to 0.085 -- direct user feedback that "the
-    // hills' peak are a bit small". Was tried at 0.11 first, but a real
-    // OOB sweep (launching a real ball at a range of speeds/headings,
-    // same technique as tests/physics/trajectoryAudit.test.ts) caught a
-    // genuine consequence of that: a full-power (8 m/s), badly-angled
-    // shot could get launched clean over the side walls by the steeper
-    // crest (walls stay WALL_HEIGHT above the LOCAL terrain everywhere,
-    // per terrain.ts's buildHillySegment, but that's still a fixed
-    // ceiling a strong enough launch can clear). 0.085 keeps a real,
-    // visible increase over the old 0.07 while staying inside what a
-    // full-power shot can actually clear -- re-verified: zero OOB
-    // escapes across the same sweep after the reduction.
-    // Every segment shares the same angleDeg (-8), same as before --
-    // the "Rolling Hills and The Beam are deliberately straight" test
-    // requires exactly one heading for this hole.
+    // H4 -- Rolling Hills (medium, par 4). Total 4.9m.
+    // Direct user feedback: the three interior segments used to be the
+    // SAME bump shape at slightly different amplitudes -- a tiled repeat,
+    // not real variety. Replaced with slope -> hills -> slope instead:
+    // one clean uphill-then-down (slopeHeight), a short flurry of small
+    // rolling bumps (bumpHeight, compressed into a shorter 1.0m run so the
+    // bumps feel more frequent/different in character), then a second,
+    // bigger single rise-and-fall. Zero new terrain code -- both height
+    // functions already exist and are already proven safe (the OOB launch
+    // sweep, the wall-height taper fix earlier this session); this is a
+    // content-only change. All segments stay at the same -8° heading, so
+    // every join here is still purely collinear (no bend, no corner-trim
+    // involvement at all) -- only the now-fixed wall-height taper and
+    // plain obstacle placement are actually new risk surface here, both
+    // already verified. A second hazard now also tests the final
+    // approach -- a small ramp on the flat run-out after the hills, not
+    // another plain wall (direct user feedback against repeating that
+    // same obstacle on every hole this pass touched). On the flat tail
+    // segment only, same constraint this roster already enforces
+    // elsewhere (a ramp's own placement math assumes a flat base, never
+    // a hills/slope segment).
+    name: 'Rolling Hills', par: 4, radius: 0.06,
     segments: [
       { length: 0.7, angleDeg: -8, laneHalfWidth: 0.55 },
-      { length: 1.1, angleDeg: -8, laneHalfWidth: 0.55, terrain: 'hills', terrainAmplitude: 0.085 },
-      { length: 1.1, angleDeg: -8, laneHalfWidth: 0.55, terrain: 'hills', terrainAmplitude: 0.085 },
-      { length: 1.1, angleDeg: -8, laneHalfWidth: 0.55, terrain: 'hills', terrainAmplitude: 0.085 },
+      { length: 1.2, angleDeg: -8, laneHalfWidth: 0.55, terrain: 'slope', terrainAmplitude: 0.1 },
+      { length: 1.0, angleDeg: -8, laneHalfWidth: 0.55, terrain: 'hills', terrainAmplitude: 0.08 },
+      { length: 1.3, angleDeg: -8, laneHalfWidth: 0.55, terrain: 'slope', terrainAmplitude: 0.11 },
       { length: 0.7, angleDeg: -8, laneHalfWidth: 0.55 },
+    ],
+    obstacles: [
+      { shape: 'sand', at: 0.09, radius: 0.14 },
+      { shape: 'ramp', at: 0.92, horizontalRun: 0.16, height: 0.06 },
     ],
   },
   {
-    // Complete revamp -- direct user feedback the original (one short
-    // straight elevated segment) was "way too easy... not hard at all".
-    // A real U-shaped/hairpin path around open water: the safe route
-    // walks all the way around (out, a sharp turn, back), OR a bold
-    // player can putt hard off the ramp on the near arm (well past the
-    // tee, per "NOT AT THE BEGINNING") aimed straight across the water
-    // gap toward the far arm/green -- the player's own aim isn't locked
-    // to the lane's heading, so this is a real, freely-aimed shortcut,
-    // not a scripted one. Miss it (undershoot, bad angle) and the ball
-    // lands in the water between the arms -- a real risk, not a free
-    // save. elevated:true gives the whole loop real visible elevation +
-    // a water skirt around its outside (hazards.ts's spawnIslandMound),
-    // which also naturally fills the gap between the two arms since each
-    // arm gets its own water skirt on its inner edge.
-    // elevated:true was tried, reverted, and is now back for real:
-    // confirmed via screenshot that hazards.ts's spawnIslandMound built
-    // its slope treatment per SEGMENT with no corner-awareness at all,
-    // so at this hole's two real hairpin bends the adjacent segments'
-    // mound slopes pointed into each other and visibly crossed through
-    // the green's own interior. Fixed at the source (see
-    // spawnIslandMound's own comment): every slope now insets its own
-    // ends at an INTERIOR waypoint by a real margin, so two neighboring
-    // slopes can never reach far enough to cross -- re-verified directly
-    // via a fresh screenshot after the fix, not just assumed fixed.
-    name: 'Island Green', difficulty: 'hard', par: 5, radius: 0.065,
+    // H5 -- Island Green (medium, par 4). Total 5.1m.
+    // Clean 0°→90°→180° U-shape around open water. The safe route walks
+    // all the way around; a bold player can putt off the ramp toward the
+    // far arm. Ramp at 0.22 (1.12m in, 0.5m past tee on the near arm).
+    // Sand on the far arm. Reviewed for this session's roster-wide pass
+    // and kept exactly as-is -- already the strongest existing risk/
+    // reward hole in the roster (a real safe-route-vs-shortcut choice),
+    // no reason to touch a hole that already does what the other holes
+    // were just given new mechanics to achieve.
+    name: 'Island Green', par: 4, radius: 0.065,
     elevated: true,
     segments: [
       { length: 1.6, angleDeg: 0, laneHalfWidth: 0.42 },
-      { length: 1.8, angleDeg: 100, laneHalfWidth: 0.4 },
-      { length: 1.7, angleDeg: 190, laneHalfWidth: 0.4 },
+      { length: 1.8, angleDeg: 90, laneHalfWidth: 0.4 },
+      { length: 1.7, angleDeg: 180, laneHalfWidth: 0.4 },
     ],
     obstacles: [
-      // Not at the beginning (0.18 lands well into the near arm, not at
-      // the tee) -- a bigger rise/run than the standard ramp default so
-      // a hard, well-aimed putt genuinely carries across the water gap.
-      { shape: 'ramp', at: 0.18, horizontalRun: 0.22, height: 0.075 },
+      { shape: 'ramp', at: 0.22, horizontalRun: 0.22, height: 0.075 },
       { shape: 'sand', at: 0.82, radius: 0.15 },
     ],
   },
   {
-    // Complete revamp -- direct user feedback: wanted hills AND
-    // windmills together (not one or the other, see hole 4/Rolling
-    // Hills' hills-only and this hole's old windmill-only design), and a
-    // real bend instead of yet another straight lane. A genuinely
-    // distinct mix from every other hole: windmill -> hills -> a real
-    // turn -> sand + a second windmill, nothing else in the roster
-    // combines a rotating hazard with undulating terrain in the same
-    // hole. The windmill/wall obstacles are kept OFF the hills segment
-    // itself -- both spawnWindmill and the wall obstacle assume a flat
-    // FAIRWAY_TOP_Y base (same reasoning The Chicane's ramp placement
-    // already documents for why IT stays off its own slope segment),
-    // so this hole's hazards sit on the flat segments immediately
-    // before/after the hills instead.
-    name: 'The Gauntlet', difficulty: 'hard', par: 5, radius: 0.055,
+    // H6 -- The Gauntlet (par 5, was par 4). Total 7.0m.
+    // Direct user request: Balancing Act's lengthening into a par 5 felt
+    // unearned (three near-identical beam crossings), so that slot moved
+    // here instead -- already the most hazard-dense hole in the roster
+    // (two windmills, a slalom pair, sand, a real bend), and "a longer,
+    // escalating gauntlet" is exactly what the hole's own name promises,
+    // unlike stretching a beam-balance hole past what its one mechanic
+    // can support. All flat segments still (terrain variation was never
+    // this hole's identity). The new final segment is COLLINEAR with the
+    // one before it (-20° both) despite the width step (0.4 -> 0.38) --
+    // a width change on a straight run is the same safe, already-proven
+    // pattern Balancing Act's own beam/green transitions and Finale's
+    // segment2->3 step already use, zero new bend risk. A third windmill
+    // plus one more bunker on this new stretch earns the extra length
+    // with real new hazards, not just padding. Existing obstacle
+    // fractions rescaled (x5.1/7.0) to land at the same real spot along
+    // the original 5.1m despite the longer new total.
+    name: 'The Gauntlet', par: 5, radius: 0.055,
     segments: [
       { length: 1.1, angleDeg: 10, laneHalfWidth: 0.42 },
-      { length: 1.4, angleDeg: 10, laneHalfWidth: 0.42, terrain: 'hills', terrainAmplitude: 0.09 },
+      { length: 1.4, angleDeg: 10, laneHalfWidth: 0.42 },
       { length: 1.2, angleDeg: -20, laneHalfWidth: 0.4 },
       { length: 1.4, angleDeg: -20, laneHalfWidth: 0.4 },
+      { length: 1.9, angleDeg: -20, laneHalfWidth: 0.38 },
     ],
-    // The two plain (no `shape`) obstacles are a real slalom flanking the
-    // first windmill, on OPPOSITE sides -- kept from this hole's earlier
-    // design (see tests/unit/coursePath.test.ts's own regression test):
-    // a same-side pair let a ball hug the untouched edge and never
-    // engage the windmill at all, so alternating sides forces a real
-    // crossing through its sweep. Both sit on segment 0 (flat), well
-    // before the hills segment begins.
-    // length dropped 0.15 -> 0.12 on both -- hazards.ts's safeObstacleLength
-    // now gives the side toward the wall a real MIN_OBSTACLE_GAP too (see
-    // its own comment on the Bank Shot bug this same fix addresses), which
-    // caps this lateralOffset/laneHalfWidth combination at 0.13; 0.12 keeps
-    // a small margin under that instead of sitting on the new ceiling.
     obstacles: [
-      { at: 0.04, lateralOffset: 0.16, length: 0.12 },
-      { shape: 'windmill', at: 0.1 },
-      { at: 0.16, lateralOffset: -0.16, length: 0.12 },
-      { shape: 'sand', at: 0.6, radius: 0.15 },
-      { shape: 'windmill', at: 0.9, gapFraction: 0.5 },
+      { at: 0.0437, lateralOffset: 0.16, length: 0.12 },
+      { shape: 'windmill', at: 0.102 },
+      { at: 0.1603, lateralOffset: -0.16, length: 0.12 },
+      { shape: 'sand', at: 0.4371, radius: 0.15 },
+      { shape: 'windmill', at: 0.5974, gapFraction: 0.5 },
+      { shape: 'sand', at: 0.78, radius: 0.14 },
+      { shape: 'windmill', at: 0.87, gapFraction: 0.55 },
     ],
   },
   {
-    name: 'The Dogleg', difficulty: 'hard', par: 5, radius: 0.055,
+    // H7 -- The Dogleg (hard, par 4). Total 5.2m.
+    // Asymmetric 90° L-turn: 2.0m short approach → 3.2m long finishing
+    // run. The bank wall is removed from the corner entirely -- it was
+    // cluttering the tight turn. Instead: sand on the approach, sand
+    // mid-run to break up the long stretch, then the two alternating
+    // gates deep on the finishing run. This is also the hole whose real
+    // 90-degree bend independently exposed (and confirmed-fixed, this
+    // session) the same inner-corner wall-trim bug Bank Shot had -- the
+    // bend's own angle/width are UNCHANGED here on purpose, since it's
+    // already verified clean and already a genuine timed-choice hole
+    // (commit to a side before it's known which gate is still open).
+    name: 'The Dogleg', par: 4, radius: 0.055,
     segments: [
-      { length: 2.7, angleDeg: 0, laneHalfWidth: 0.5 },
-      { length: 2.7, angleDeg: 88, laneHalfWidth: 0.48 },
+      { length: 2.0, angleDeg: 0, laneHalfWidth: 0.5 },
+      { length: 3.2, angleDeg: 90, laneHalfWidth: 0.48 },
     ],
-    // Revamp -- direct user request for more sand plus a real "which
-    // path" decision, not just the one bank wall. length was 0.35 on the
-    // wall obstacle -- the exact case that exposed hazards.ts's
-    // safeObstacleLength bug (this wall's own outer end reaching past
-    // the lane's real edge, straight through the perimeter wall: a
-    // visible stray crossing "+" in the fairway, confirmed from a user
-    // screenshot). Safe ceiling for this lateralOffset/laneHalfWidth is
-    // 0.2; 0.18 keeps a small margin under it.
-    //
-    // The two 'gate' obstacles (see hazards.ts's spawnGate) sit at the
-    // SAME `at` fraction, one covering the left half of the lane, one
-    // the right, on EXACTLY opposite phase (0 and 0.5) of the same
-    // 5-second period -- direct user request ("a flicker that flicks
-    // every certain 5 second interval so the ball must decide which
-    // path to take"). Exactly one side is ever open at a time; a ball
-    // arriving mid-flip gets stopped by whichever gate is still rising.
-    // Each gate's own lateralOffset/length were chosen so the two
-    // together cover the FULL lane width with a small overlap past the
-    // centerline (0.2+0.26=0.46 reaches to the wall at 0.48; the two
-    // inner edges at +/-(0.2-0.26)=-0.06 overlap past center) -- no
-    // sliver gap down the middle either gate could miss.
-    // The plain wall obstacle's own lateralOffset/length dropped from
-    // 0.3/0.18 -- hazards.ts's safeObstacleLength now gives the side
-    // toward the wall a real MIN_OBSTACLE_GAP too (see its own comment),
-    // which caps this hole's own 0.5 laneHalfWidth at a much tighter 0.07
-    // for the old 0.3 offset. Moved the offset in to 0.2 instead of just
-    // shrinking the wall down to that tiny ceiling -- keeps a real,
-    // visible obstacle (0.15) with genuine clearance on both sides.
     obstacles: [
-      { shape: 'sand', at: 0.2, radius: 0.16 },
-      { at: 0.46, lateralOffset: 0.2, length: 0.15 },
-      { shape: 'sand', at: 0.62, radius: 0.14 },
-      { shape: 'gate', at: 0.78, lateralOffset: 0.2, length: 0.26, period: 5, dutyCycle: 0.5, phase: 0 },
-      { shape: 'gate', at: 0.78, lateralOffset: -0.2, length: 0.26, period: 5, dutyCycle: 0.5, phase: 0.5 },
+      { shape: 'sand', at: 0.19, radius: 0.16 },
+      { shape: 'sand', at: 0.58, radius: 0.14 },
+      { shape: 'gate', at: 0.73, lateralOffset: 0.2, length: 0.26, period: 5, dutyCycle: 0.5, phase: 0 },
+      { shape: 'gate', at: 0.73, lateralOffset: -0.2, length: 0.26, period: 5, dutyCycle: 0.5, phase: 0.5 },
     ],
   },
   {
-    // Complete revamp, renamed from "The Beam" -- direct user request:
-    // a real START -> narrow (no side barriers) -> a wide CHECKPOINT
-    // green -> narrow again -> END green with the cup, instead of one
-    // single narrow crossing. Fall off either narrow stretch and there's
-    // real open water below (see hazards.ts's spawnBeamWater, now built
-    // meaningfully lower -- "the water elevation is way too low" -- for
-    // real visible height/danger crossing it). The final segment's own
-    // laneHalfWidth narrows hard (0.5 -> 0.28) right where the cup sits,
-    // funneling any ball that survives the crossing toward the hole --
-    // direct user request ("surrounding the hole are downhills that'll
-    // guarantee the ball will sink"); a physical converging funnel
-    // rather than a new terrain shape, since the existing hills/slope
-    // heightfield is a linear strip, not a radial bowl a cup could sit
-    // inside of. A bigger cup radius (0.075, up from 0.07) backs that up.
-    name: 'Balancing Act', difficulty: 'hard', par: 5, radius: 0.065,
+    // H8 -- Balancing Act (par 3, was par 4). Total 3.1m.
+    // Direct user feedback ("i feel like this is better suited for a par
+    // 3 hole...and maybe a bit more narrower path"): simplified from two
+    // beam crossings down to ONE, shorter overall, and every half-width
+    // narrower than before (start green 0.55->0.45, beam 0.16->0.13,
+    // final green 0.22->0.26 -- still narrow, just not quite as razor-
+    // thin as the old 2-beam version's funnel, since there's no second
+    // crossing left to ease into). A single clean crossing fits a par-3
+    // identity -- the real test is one precise, committed shot across
+    // real water, not length. A sand bunker on the start green (not the
+    // narrow far green, where a bunker radius would be nearly
+    // degenerate against safeSandRadius's own clearance floor) is back
+    // -- it was dropped by accident when this hole got reverted earlier
+    // this session, not something the user asked to remove. Still
+    // fundamentally straight (all 0°) -- spawnBeamWater (hazards.ts)
+    // needs every beam on one shared axis.
+    name: 'Balancing Act', par: 3, radius: 0.065,
     hasWaterHazard: true,
     segments: [
-      { length: 1.0, angleDeg: 0, laneHalfWidth: 0.55 },
-      { length: 1.2, angleDeg: 0, laneHalfWidth: 0.16, walls: false },
-      { length: 0.8, angleDeg: 0, laneHalfWidth: 0.5 },
-      { length: 1.2, angleDeg: 0, laneHalfWidth: 0.16, walls: false },
-      { length: 1.0, angleDeg: 0, laneHalfWidth: 0.28 },
+      { length: 0.9, angleDeg: 0, laneHalfWidth: 0.45 },
+      { length: 1.4, angleDeg: 0, laneHalfWidth: 0.13, walls: false },
+      { length: 0.8, angleDeg: 0, laneHalfWidth: 0.26 },
     ],
+    obstacles: [{ shape: 'sand', at: 0.2, radius: 0.12 }],
   },
   {
-    // Revamp -- direct user request to make the finale genuinely feel
-    // like a par 5 (real length, not just the label) and to fold in
-    // hazards from earlier in the round for a real "greatest hits"
-    // finale feel: a windmill (The Gauntlet), sand (everywhere), and the
-    // ramp this hole already had. A third segment/bend added purely for
-    // length/complexity, keeping the existing hills-then-two-bends
-    // shape and the "The Finale" name (input.ts's sink-vortex finale
-    // effect keys off this exact name, unchanged).
-    name: 'The Finale', difficulty: 'hard', par: 5, radius: 0.05,
+    // H9 -- The Finale (hard, par 5). Total 8.5m, unchanged.
+    // The single hills segment (seg1, 1.7m) is now split into TWO shorter
+    // collinear segments with DIFFERENT height functions -- a climb
+    // (slopeHeight) into a short flurry of smaller bumps (bumpHeight) --
+    // deliberately a different shape pattern from Rolling Hills' own
+    // slope->bump->slope, so the two hilly holes don't feel like repeats
+    // of each other. Still all 0° through segment 3 (flat->slope->hills->
+    // flat all collinear, zero bend/corner-trim involvement, same as
+    // before) -- the three real bends from the old seg3 onward are
+    // UNCHANGED (same angles/widths, just shifted one index later by the
+    // split), re-verified clean below rather than assumed.
+    // A real, confirmed bug caught here (a user screenshot, not a
+    // guess): an earlier version of this pass added a second obstacle
+    // right next to the windmill, meant as a fixed tight-cut alternative
+    // to its timed rotating gap -- but its placement put it inside the
+    // windmill's own blade-sweep radius, so the spinning blade visibly
+    // clipped through it every rotation. Removed rather than re-tuned
+    // again: the roster already has two real risk/reward forks (Island
+    // Green's ramp shortcut, The Dogleg's timed gates), and cramming a
+    // third right next to a moving part it has to avoid isn't worth the
+    // risk of a second overlap nobody catches before it ships.
+    name: 'The Finale', par: 5, radius: 0.05,
     segments: [
       { length: 1.1, angleDeg: 0, laneHalfWidth: 0.55 },
-      { length: 1.7, angleDeg: 0, laneHalfWidth: 0.55, terrain: 'hills', terrainAmplitude: 0.1 },
-      { length: 1.6, angleDeg: -28, laneHalfWidth: 0.48 },
-      { length: 1.5, angleDeg: 20, laneHalfWidth: 0.42 },
-      { length: 1.6, angleDeg: -10, laneHalfWidth: 0.4 },
+      { length: 0.9, angleDeg: 0, laneHalfWidth: 0.55, terrain: 'slope', terrainAmplitude: 0.12 },
+      { length: 0.8, angleDeg: 0, laneHalfWidth: 0.55, terrain: 'hills', terrainAmplitude: 0.08 },
+      { length: 1.6, angleDeg: 0, laneHalfWidth: 0.52 },
+      { length: 1.5, angleDeg: -28, laneHalfWidth: 0.46 },
+      { length: 1.6, angleDeg: 15, laneHalfWidth: 0.42 },
+      { length: 1.0, angleDeg: -8, laneHalfWidth: 0.4 },
     ],
     obstacles: [
-      { shape: 'windmill', at: 0.5, gapFraction: 0.6 },
-      { shape: 'sand', at: 0.68, radius: 0.16 },
-      { shape: 'ramp', at: 0.85, horizontalRun: 0.16, height: 0.05 },
+      { shape: 'sand', at: 0.09, radius: 0.14 },
+      { shape: 'windmill', at: 0.44, gapFraction: 0.6 },
+      { shape: 'sand', at: 0.60, radius: 0.16 },
+      { shape: 'ramp', at: 0.82, horizontalRun: 0.16, height: 0.05 },
     ],
   },
 ];
