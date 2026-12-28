@@ -11,22 +11,31 @@
  * Browsers block audio until a real user gesture -- `resume()` is called
  * from input.ts's title-screen Enter/Space handler, which already is one.
  */
+// Root-absolute paths resolve against the actual domain root, not this
+// app's own deployed base -- fine on a local dev server or a Pages site
+// hosted at a domain's true root, but GitHub Pages' ordinary project
+// sites (https://<user>.github.io/<repo>/) serve from a REAL subpath, so
+// a hardcoded '/audio/...' 404s there even though the exact same file
+// loads fine locally. import.meta.env.BASE_URL is Vite's own resolved
+// `base` config (see vite.config.ts) -- already '/' in dev, so this is a
+// no-op locally and only actually matters once deployed.
+const BASE = import.meta.env.BASE_URL;
 export const SOUND_URLS = {
-  swingWhoosh: '/audio/swing_whoosh.wav',
-  puttImpact: '/audio/putt_impact.wav',
-  wallBank: '/audio/wall_bank.wav',
-  sandShuffle: '/audio/sand_shuffle.wav',
-  sink: '/audio/sink.wav',
-  giveUp: '/audio/give_up.wav',
-  uiConfirm: '/audio/ui_confirm.wav',
-  roundComplete: '/audio/round_complete.wav',
-  ambientLoop: '/audio/ambient_loop.wav',
+  swingWhoosh: `${BASE}audio/swing_whoosh.wav`,
+  puttImpact: `${BASE}audio/putt_impact.wav`,
+  wallBank: `${BASE}audio/wall_bank.wav`,
+  sandShuffle: `${BASE}audio/sand_shuffle.wav`,
+  sink: `${BASE}audio/sink.wav`,
+  giveUp: `${BASE}audio/give_up.wav`,
+  uiConfirm: `${BASE}audio/ui_confirm.wav`,
+  roundComplete: `${BASE}audio/round_complete.wav`,
+  ambientLoop: `${BASE}audio/ambient_loop.wav`,
   // Two new clips (the other 9 above are the original PyBullet-era set,
   // recovered byte-for-byte from git history -- see this file's own
   // comment). These didn't exist before; synthesized fresh with the same
   // procedural, not-downloaded approach via scripts/generate-new-sfx.mjs.
-  robotGlide: '/audio/robot_glide.wav', // the between-strokes glide (input.ts's 'moving' phase) was silent before
-  splash: '/audio/splash.wav', // hole 8's water hazard ("Balancing Act", formerly "The Beam")
+  robotGlide: `${BASE}audio/robot_glide.wav`, // the between-strokes glide (input.ts's 'moving' phase) was silent before
+  splash: `${BASE}audio/splash.wav`, // hole 8's water hazard ("Balancing Act", formerly "The Beam")
 } as const;
 
 export type SoundName = keyof typeof SOUND_URLS;

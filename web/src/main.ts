@@ -463,7 +463,13 @@ await audio.loadAll();
 // to require.
 let robot: URDFRobot;
 try {
-  robot = await urdfLoader.loadAsync('/models/kuka_iiwa/model.urdf');
+  // import.meta.env.BASE_URL, not a hardcoded '/' -- see audio.ts's own
+  // comment on why a root-absolute path 404s under GitHub Pages' real
+  // project-site subpath even though it resolves fine locally. URDFLoader
+  // resolves every mesh path INSIDE model.urdf relative to this same
+  // fetched URL, so fixing just this one call site is enough -- nothing
+  // inside the URDF itself needs touching.
+  robot = await urdfLoader.loadAsync(`${import.meta.env.BASE_URL}models/kuka_iiwa/model.urdf`);
 } catch (err) {
   statusEl.textContent = `Failed to load the KUKA arm: ${String(err)}`;
   console.error(err);
