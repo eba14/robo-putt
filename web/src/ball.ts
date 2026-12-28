@@ -151,6 +151,17 @@ const SAND_LINEAR_DAMPING = 12;
 const SAND_ENTRY_SPEED_FOR_MAX_CUT = 3.0; // m/s -- speed at which the cut saturates
 const SAND_ENTRY_MIN_CUT = 0.15; // fraction lost even at a near-stationary entry
 const SAND_ENTRY_MAX_CUT = 0.5; // fraction lost at/above SAND_ENTRY_SPEED_FOR_MAX_CUT
+// Direct user request: traps now vary in real radius per hole (a small
+// precision pit vs. a big sweeping bunker), and the physics should feel
+// that difference, not just look it -- a bigger trap is deeper/looser
+// sand in real mini golf, not just a wider patch of the same stuff.
+// REFERENCE_RADIUS is the roster's own rough "typical" trap size (most
+// sit near here); sizeFactor scales every severity knob around 1.0 at
+// that reference, clamped so a tiny trap never becomes a non-event and a
+// big one never becomes an outright wall.
+const SAND_REFERENCE_RADIUS = 0.15;
+const SAND_SIZE_FACTOR_MIN = 0.7;
+const SAND_SIZE_FACTOR_MAX = 1.5;
 
 export function applySandEffect(
   ball: Ball,
@@ -159,14 +170,17 @@ export function applySandEffect(
   hazardZones: { center: [number, number]; radius: number }[],
   wasInSand: boolean,
 ): boolean {
-  const isInSand = hazardZones.some((zone) => distanceXY(ballX, ballZ, zone.center[0], zone.center[1]) < zone.radius);
+  const zone = hazardZones.find((z) => distanceXY(ballX, ballZ, z.center[0], z.center[1]) < z.radius);
+  const isInSand = zone !== undefined;
   if (isInSand && !wasInSand) {
-    ball.collider.setFriction(SAND_FRICTION);
-    ball.body.setLinearDamping(SAND_LINEAR_DAMPING);
+    const sizeFactor = Math.max(SAND_SIZE_FACTOR_MIN, Math.min(SAND_SIZE_FACTOR_MAX, zone.radius / SAND_REFERENCE_RADIUS));
+    ball.collider.setFriction(Math.min(0.95, SAND_FRICTION * sizeFactor));
+    ball.body.setLinearDamping(SAND_LINEAR_DAMPING * sizeFactor);
     const v = ball.body.linvel();
     const speed = Math.hypot(v.x, v.z);
     const t = Math.max(0, Math.min(1, speed / SAND_ENTRY_SPEED_FOR_MAX_CUT));
-    const cutFraction = SAND_ENTRY_MIN_CUT + (SAND_ENTRY_MAX_CUT - SAND_ENTRY_MIN_CUT) * t;
+    const baseCutFraction = SAND_ENTRY_MIN_CUT + (SAND_ENTRY_MAX_CUT - SAND_ENTRY_MIN_CUT) * t;
+    const cutFraction = Math.min(0.75, baseCutFraction * sizeFactor);
     ball.body.setLinvel({ x: v.x * (1 - cutFraction), y: v.y, z: v.z * (1 - cutFraction) }, true);
   } else if (wasInSand && !isInSand) {
     ball.collider.setFriction(BALL_FRICTION);

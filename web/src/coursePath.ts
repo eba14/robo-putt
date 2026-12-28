@@ -24,6 +24,32 @@ export interface Obstacle {
   horizontalRun?: number;
   height?: number;
   gapFraction?: number;
+  // 'sand' only -- direct user request for real shape variety (every trap
+  // was the same circular pile regardless of hole). Purely visual: the
+  // underlying hazardZone the ball actually reacts to (hazards.ts's
+  // spawnSand) stays the same proven circular radius check either way, a
+  // square patch is just drawn a bit smaller than that circle's own
+  // diameter (corners inside the functional radius, flat edges a touch
+  // inside it too) so the visible sand never promises more hazard than
+  // the physics actually delivers. Defaults to 'circle' -- every existing
+  // hole's sand stays exactly as it rendered before this field existed.
+  sandShape?: 'circle' | 'square';
+  // 'gate' only -- overrides hazards.ts's own default safety margin
+  // (MIN_OBSTACLE_GAP) for JUST this obstacle's own safeObstacleLength
+  // clamp. Every other obstacle keeps a guaranteed permanent gap on
+  // purpose (that's the whole safety net) -- a gate is the one exception
+  // that's allowed to want zero gap, because it's never permanently
+  // closed: direct user request, The Chicane's own gate should be ONE
+  // real barrier spanning the lane's full width while raised, not two
+  // alternating halves (that's The Dogleg's own, deliberately different,
+  // "which side" mechanic) -- which only works if nothing clamps it back
+  // down to leave a static sliver always open on the side.
+  minGap?: number;
+  // 'windmill' only -- angular speed in rad/s (default 1.6, hazards.ts's
+  // own historical tuned value). Direct user request: Finale's three
+  // windmills should each feel distinct, not three copies of the same
+  // rotation.
+  speed?: number;
   // 'gate' only -- see hazards.ts's spawnGate. A real barrier that rises
   // up out of the floor and drops back down on a fixed cycle, instead of
   // sitting still like every other obstacle: `period` is the full
@@ -225,7 +251,7 @@ export const HOLES: Hole[] = [
     // real no matter how this radius gets tuned later.
     name: 'The Long Green', par: 3, radius: 0.06,
     segments: [{ length: 3.0, angleDeg: 7, laneHalfWidth: 0.36 }],
-    obstacles: [{ shape: 'sand', at: 0.55, radius: 0.16 }],
+    obstacles: [{ shape: 'sand', at: 0.55, radius: 0.14 }],
   },
   {
     // H2 -- Bank Shot (par 4, was par 3). Total 3.9m.
@@ -253,7 +279,7 @@ export const HOLES: Hole[] = [
       { length: 1.7, angleDeg: 45, laneHalfWidth: 0.48 },
     ],
     obstacles: [
-      { shape: 'sand', at: 0.254, radius: 0.15 },
+      { shape: 'sand', at: 0.254, radius: 0.19, sandShape: 'square' },
       { at: 0.662, lateralOffset: 0.18, length: 0.26 },
     ],
   },
@@ -263,14 +289,19 @@ export const HOLES: Hole[] = [
     // shape was already verified clean), just slightly longer (1.2m each
     // -> 1.3/1.4/1.3) to reach 4.0m -- a pure length change never touches
     // the corner-trim math (only angle + width feed that), so this is
-    // zero new bend risk. A single timed gate now sits mid-S (the 20-
-    // degree middle segment) -- direct user feedback against reusing the
-    // same plain-wall obstacle on every hole this pass touched, so this
-    // reuses the GATE mechanic (already proven on The Dogleg) instead of
-    // another static wall: a real "is it down yet" timing read layered
-    // onto the zigzag itself, distinct from Dogleg's own two-sided timed
-    // fork (one gate here, not a pair -- the open side is always the
-    // SAME side, just open/closed on a cycle, not "which side").
+    // zero new bend risk.
+    // Direct user request, twice now: this gate must be ONE real barrier
+    // spanning the lane's FULL width while raised -- not The Dogleg's own
+    // "two alternating halves, pick a side" mechanic (that one stays
+    // exactly as it is; this is a deliberately different read: there's
+    // only ever one way through, you just have to wait for it). A single
+    // centered gate with length == laneHalfWidth reaches exactly to both
+    // walls, and minGap: 0 (see this Obstacle field's own comment in its
+    // interface) stops safeObstacleLength from clamping that back down to
+    // leave a permanent sliver open on one side the way every OTHER
+    // obstacle's safety margin deliberately would -- a gate is allowed
+    // that exception because it's never permanently closed, only on a
+    // real timed cycle.
     name: 'The Chicane', par: 4, radius: 0.055,
     segments: [
       { length: 1.3, angleDeg: -15, laneHalfWidth: 0.42 },
@@ -278,8 +309,8 @@ export const HOLES: Hole[] = [
       { length: 1.3, angleDeg: -10, laneHalfWidth: 0.42 },
     ],
     obstacles: [
-      { shape: 'gate', at: 0.5, lateralOffset: 0.14, length: 0.22, period: 3.5, dutyCycle: 0.55 },
-      { shape: 'sand', at: 0.85, radius: 0.13 },
+      { shape: 'gate', at: 0.5, lateralOffset: 0, length: 0.42, minGap: 0, period: 3.5, dutyCycle: 0.5, phase: 0 },
+      { shape: 'sand', at: 0.85, radius: 0.10, sandShape: 'square' },
     ],
   },
   {
@@ -313,7 +344,7 @@ export const HOLES: Hole[] = [
       { length: 0.7, angleDeg: -8, laneHalfWidth: 0.55 },
     ],
     obstacles: [
-      { shape: 'sand', at: 0.09, radius: 0.14 },
+      { shape: 'sand', at: 0.09, radius: 0.22 },
       { shape: 'ramp', at: 0.92, horizontalRun: 0.16, height: 0.06 },
     ],
   },
@@ -367,12 +398,12 @@ export const HOLES: Hole[] = [
     ],
     obstacles: [
       { at: 0.0437, lateralOffset: 0.16, length: 0.12 },
-      { shape: 'windmill', at: 0.102 },
+      { shape: 'windmill', at: 0.102, speed: 1.6 },
       { at: 0.1603, lateralOffset: -0.16, length: 0.12 },
-      { shape: 'sand', at: 0.4371, radius: 0.15 },
-      { shape: 'windmill', at: 0.5974, gapFraction: 0.5 },
-      { shape: 'sand', at: 0.78, radius: 0.14 },
-      { shape: 'windmill', at: 0.87, gapFraction: 0.55 },
+      { shape: 'sand', at: 0.4371, radius: 0.19 },
+      { shape: 'windmill', at: 0.5974, gapFraction: 0.5, speed: 2.4 },
+      { shape: 'sand', at: 0.78, radius: 0.11 },
+      { shape: 'windmill', at: 0.87, gapFraction: 0.55, speed: 1.0 },
     ],
   },
   {
@@ -393,8 +424,8 @@ export const HOLES: Hole[] = [
       { length: 3.2, angleDeg: 90, laneHalfWidth: 0.48 },
     ],
     obstacles: [
-      { shape: 'sand', at: 0.19, radius: 0.16 },
-      { shape: 'sand', at: 0.58, radius: 0.14 },
+      { shape: 'sand', at: 0.19, radius: 0.21, sandShape: 'square' },
+      { shape: 'sand', at: 0.58, radius: 0.12 },
       { shape: 'gate', at: 0.73, lateralOffset: 0.2, length: 0.26, period: 5, dutyCycle: 0.5, phase: 0 },
       { shape: 'gate', at: 0.73, lateralOffset: -0.2, length: 0.26, period: 5, dutyCycle: 0.5, phase: 0.5 },
     ],
@@ -423,7 +454,7 @@ export const HOLES: Hole[] = [
       { length: 1.4, angleDeg: 0, laneHalfWidth: 0.13, walls: false },
       { length: 0.8, angleDeg: 0, laneHalfWidth: 0.26 },
     ],
-    obstacles: [{ shape: 'sand', at: 0.2, radius: 0.12 }],
+    obstacles: [{ shape: 'sand', at: 0.2, radius: 0.09 }],
   },
   {
     // H9 -- The Finale (hard, par 5). Total 8.5m, unchanged.
@@ -447,6 +478,20 @@ export const HOLES: Hole[] = [
     // Green's ramp shortcut, The Dogleg's timed gates), and cramming a
     // third right next to a moving part it has to avoid isn't worth the
     // risk of a second overlap nobody catches before it ships.
+    // Expanded per direct user request: 3 windmills (each a genuinely
+    // different rotation speed -- 1.6 "default", 2.4 "fast/snappy", 1.0
+    // "slow/lumbering", reusing the same `speed` field Gauntlet's own
+    // three windmills now vary by too) and 2 ramps (distinguished height/
+    // run: 0.16/0.05 vs a bigger 0.22/0.08), matching its own "greatest
+    // hits finale" identity -- the longest, most hazard-dense hole should
+    // actually feel like it, not repeat the same single windmill/ramp
+    // twice over a longer track. All five new/moved fractions land on
+    // flat (non-hills/slope) segments only, same constraint every ramp/
+    // windmill placement in this roster already respects, and are spaced
+    // comfortably apart along the path (checked against each windmill's
+    // own blade-sweep radius, not just eyeballed) so nothing overlaps a
+    // neighboring hazard the way an earlier pass's windmill-adjacent wall
+    // once did on this exact hole.
     name: 'The Finale', par: 5, radius: 0.05,
     segments: [
       { length: 1.1, angleDeg: 0, laneHalfWidth: 0.55 },
@@ -458,10 +503,13 @@ export const HOLES: Hole[] = [
       { length: 1.0, angleDeg: -8, laneHalfWidth: 0.4 },
     ],
     obstacles: [
-      { shape: 'sand', at: 0.09, radius: 0.14 },
-      { shape: 'windmill', at: 0.44, gapFraction: 0.6 },
-      { shape: 'sand', at: 0.60, radius: 0.16 },
+      { shape: 'sand', at: 0.09, radius: 0.20 },
+      { shape: 'ramp', at: 0.37, horizontalRun: 0.22, height: 0.08 },
+      { shape: 'windmill', at: 0.44, gapFraction: 0.6, speed: 1.6 },
+      { shape: 'sand', at: 0.60, radius: 0.20 },
+      { shape: 'windmill', at: 0.75, gapFraction: 0.5, speed: 2.4 },
       { shape: 'ramp', at: 0.82, horizontalRun: 0.16, height: 0.05 },
+      { shape: 'windmill', at: 0.93, gapFraction: 0.55, speed: 1.0 },
     ],
   },
 ];

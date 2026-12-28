@@ -35,8 +35,15 @@ const TRUNK_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x6b4a2f, roughne
 const FOLIAGE_MATERIALS = [0x2f7a34, 0x379142, 0x266b2e, 0x3f8a3a].map(
   (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.85 }),
 );
-const BUSH_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x357a3a, roughness: 0.9 });
-const ROCK_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x8a8478, roughness: 0.95 });
+// A few distinct shades each, same "don't read as stamped copies" reason
+// FOLIAGE_MATERIALS already exists for trees -- bushes/rocks previously
+// had just one fixed color apiece.
+const BUSH_MATERIALS = [0x357a3a, 0x2d6b32, 0x3f8a42].map(
+  (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.9 }),
+);
+const ROCK_MATERIALS = [0x8a8478, 0x7d796e, 0x968f80].map(
+  (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.95 }),
+);
 
 function pick<T>(rand: () => number, items: T[]): T {
   return items[Math.floor(rand() * items.length)];
@@ -97,7 +104,7 @@ function spawnTree(world: RAPIER.World, scene: THREE.Scene, x: number, z: number
 
 function spawnBush(scene: THREE.Scene, x: number, z: number, rand: () => number, handles: CleanupHandle[]) {
   const r = 0.05 + rand() * 0.035;
-  const bush = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 0), BUSH_MATERIAL);
+  const bush = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 0), pick(rand, BUSH_MATERIALS));
   bush.position.set(x, r * 0.75, z);
   bush.rotation.set(rand() * Math.PI, rand() * Math.PI, rand() * Math.PI);
   bush.castShadow = true;
@@ -108,7 +115,7 @@ function spawnBush(scene: THREE.Scene, x: number, z: number, rand: () => number,
 
 function spawnRock(scene: THREE.Scene, x: number, z: number, rand: () => number, handles: CleanupHandle[]) {
   const r = 0.03 + rand() * 0.025;
-  const rock = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 0), ROCK_MATERIAL);
+  const rock = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 0), pick(rand, ROCK_MATERIALS));
   rock.position.set(x, r * 0.5, z);
   rock.rotation.set(rand() * Math.PI, rand() * Math.PI, rand() * Math.PI);
   rock.scale.set(1, 0.7 + rand() * 0.3, 1);

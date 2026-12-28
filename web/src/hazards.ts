@@ -265,9 +265,29 @@ function spawnIsland(world: RAPIER.World, scene: THREE.Scene, position: [number,
   return { handles: [{ body, mesh }] };
 }
 
-function spawnSand(scene: THREE.Scene, position: [number, number], laneHalfWidth: number, requestedRadius: number): ObstacleResult {
+function spawnSand(
+  scene: THREE.Scene,
+  position: [number, number],
+  laneAngle: number,
+  laneHalfWidth: number,
+  requestedRadius: number,
+  shape: 'circle' | 'square',
+): ObstacleResult {
   const radius = safeSandRadius(requestedRadius, laneHalfWidth);
-  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, 0.002, 32), SAND_MATERIAL);
+  // Square patch sized a touch INSIDE the functional circle (see this
+  // field's own Obstacle comment in coursePath.ts) -- 0.8x the circle's
+  // own diameter, so its corners still sit inside the real hazardZone
+  // radius the ball actually reacts to, never promising sand the physics
+  // doesn't deliver. Rotated to the lane's own heading (unlike the
+  // circle, which doesn't care) so it reads as sitting IN the lane, not
+  // as a world-axis-aligned square dropped on top of an angled fairway.
+  const mesh = shape === 'square'
+    ? new THREE.Mesh(new THREE.BoxGeometry(radius * 1.6, 0.002, radius * 1.6), SAND_MATERIAL)
+    : new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, 0.002, 32), SAND_MATERIAL);
+  if (shape === 'square') {
+    const rot = yawQuaternion(laneAngle);
+    mesh.quaternion.set(rot.x, rot.y, rot.z, rot.w);
+  }
   mesh.position.set(position[0], 0.005, position[1]); // above the fairway's 0.003 top, see course.ts's comment
   mesh.receiveShadow = true;
   scene.add(mesh);
@@ -394,7 +414,7 @@ function spawnRamp(
 export const WINDMILL_BLADE_Y = 0.03;
 export const WINDMILL_BLADE_HALF_HEIGHT = 0.028;
 
-function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [number, number], laneHalfWidth: number, gapFraction: number): ObstacleResult {
+function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [number, number], laneHalfWidth: number, gapFraction: number, speed = 1.6): ObstacleResult {
   // A real, confirmed VISUAL bug fixed here (found from a screenshot, not
   // a guess): postHeight (0.14) used to be almost 2.5x the blade's own
   // height band (WINDMILL_BLADE_Y +/- WINDMILL_BLADE_HALF_HEIGHT, which
@@ -456,7 +476,7 @@ function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [numbe
     RAPIER.ColliderDesc.cuboid(bladeHalfLength, bladeHalfHeight, bladeHalfThickness).setFriction(0.4),
     bladeBody,
   );
-  bladeBody.setAngvel({ x: 0, y: 1.6, z: 0 }, true); // matches hazards.py's targetVelocity=1.6 rad/s
+  bladeBody.setAngvel({ x: 0, y: speed, z: 0 }, true); // 1.6 rad/s matches hazards.py's targetVelocity by default
 
   const bladeMesh = new THREE.Mesh(
     new THREE.BoxGeometry(bladeHalfLength * 2, bladeHalfHeight * 2, bladeHalfThickness * 2),
@@ -538,8 +558,9 @@ function spawnGate(
   period: number,
   dutyCycle: number,
   phase: number,
+  minGap: number,
 ): ObstacleResult {
-  const length = safeObstacleLength(lateralOffset, requestedLength, laneHalfWidth);
+  const length = safeObstacleLength(lateralOffset, requestedLength, laneHalfWidth, minGap);
   const gateX = obPos[0] + perp[0] * lateralOffset;
   const gateZ = obPos[1] + perp[1] * lateralOffset;
   const halfHeight = wallHeight / 2;
@@ -587,7 +608,7 @@ export function spawnObstacle(
     case 'island':
       return spawnIsland(world, scene, obPos, laneHalfWidth, obstacle.radius ?? 0.15);
     case 'sand':
-      return spawnSand(scene, obPos, laneHalfWidth, obstacle.radius ?? 0.2);
+      return spawnSand(scene, obPos, laneAngle, laneHalfWidth, obstacle.radius ?? 0.2, obstacle.sandShape ?? 'circle');
     case 'ramp':
       // height default raised 0.03 -> 0.045 (verified via an isolated
       // Rapier climb test first, not guessed -- a moderate 1.8 m/s putt
@@ -595,12 +616,13 @@ export function spawnObstacle(
       // same threshold character as before, just a more visible rise).
       return spawnRamp(world, scene, obPos, laneAngle, laneHalfWidth, obstacle.horizontalRun ?? 0.14, obstacle.height ?? 0.045);
     case 'windmill':
-      return spawnWindmill(world, scene, obPos, laneHalfWidth, obstacle.gapFraction ?? 0.55);
+      return spawnWindmill(world, scene, obPos, laneHalfWidth, obstacle.gapFraction ?? 0.55, obstacle.speed ?? 1.6);
     case 'gate':
       return spawnGate(
         world, scene, obPos, perp, laneAngle, laneHalfWidth, wallHeight,
         obstacle.lateralOffset ?? 0, obstacle.length ?? laneHalfWidth * 0.8,
         obstacle.period ?? 3, obstacle.dutyCycle ?? 0.5, obstacle.phase ?? 0,
+        obstacle.minGap ?? MIN_OBSTACLE_GAP,
       );
     default: {
       // A cross-lane bank-shot wall.

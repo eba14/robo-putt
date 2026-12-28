@@ -169,7 +169,44 @@ function smoothstep(t: number): number {
 // press skips it early (see updateIntro) so it's a beat, not a tax.
 const INTRO_DURATION = 1.8; // seconds
 
-type Phase = 'title' | 'intro' | 'aim' | 'power' | 'swinging' | 'settling' | 'moving' | 'sunk' | 'complete';
+type Phase = 'title' | 'intro' | 'aim' | 'power' | 'precision' | 'swinging' | 'settling' | 'moving' | 'sunk' | 'complete';
+
+// --- precision/steadiness meter -----------------------------------------
+// Direct user request: aim+power alone always deliver exactly the
+// direction/speed dialed in, which a player can solve once and repeat --
+// "the default direction and speed ranges are kind of obvious and easy."
+// One more real, timing-based read before the putt fires: a needle sweeps
+// a bar; locking it inside the clean zone fires the putt true, locking it
+// outside deviates the actual shot by an amount that scales with how far
+// off the lock was -- same genre as a classic golf-game swing meter, built
+// from scratch here (nothing like it existed in this file before).
+const PRECISION_SWEEP_PERIOD = 1.1; // seconds for one full 0->1->0 sweep
+const PRECISION_CLEAN_HALF_WIDTH = 0.1; // the clean zone spans [0.5-this, 0.5+this]
+// A hard ceiling so a player who never locks at all still eventually
+// putts -- same "don't let this phase stall the game forever" rule
+// SETTLE_TIMEOUT/MAX_STROKES already apply elsewhere in this file.
+// Raised 2.6->20 per direct user request (real breathing room to react,
+// not a split-second reflex check) -- the e2e round test was updated
+// alongside this to actually press Enter/Space during this phase now
+// (same "don't let the test assume the old number" rule the settle-
+// timing history already established) rather than ride this much longer
+// timeout on every single stroke, which would have made a already-long
+// test impractically slow. Resolves against wherever the sweep happens
+// to be at that instant, same as a player's own late lock would.
+const PRECISION_TIMEOUT = 20; // seconds
+// Worst-case angular deviation (a lock at the very edge of the bar) --
+// scaled by both how far outside the clean zone the lock landed AND a
+// random factor, so the same "miss distance" doesn't always cost the
+// exact same, predictable amount -- the whole point is unpredictability
+// for anything less than a clean lock, not a new, differently-shaped
+// predictable formula.
+const PRECISION_MAX_DEVIATION_RAD = 0.3; // ~17 degrees at the worst miss
+const PRECISION_MAX_POWER_LOSS = 0.18; // fraction of confirmed power lost at the worst miss
+// How long the result text ("Clean hit!" / "Off-center...") stays up
+// before the swing actually fires -- a silent instant cut from "you just
+// locked the meter" straight to the putt animation would read as the lock
+// not having done anything at all.
+const PRECISION_RESULT_HOLD = 0.6; // seconds
 
 export class RoundController {
   private phase: Phase = 'title';
@@ -202,6 +239,10 @@ export class RoundController {
   private powerHeldTime = 0;
   private confirmedAngle = 0;
   private confirmedPower = 0;
+  private precisionElapsed = 0;
+  private precisionResultElapsed = 0;
+  private precisionLockedNeedle = 0;
+  private precisionResolved = false;
   private strokes = 0;
   private restElapsed = 0;
   private settlingElapsed = 0;
@@ -308,6 +349,9 @@ export class RoundController {
         break;
       case 'power':
         this.updatePower(dt);
+        break;
+      case 'precision':
+        this.updatePrecision(dt);
         break;
       case 'swinging':
         this.swing.update(dt);
@@ -472,8 +516,89 @@ export class RoundController {
 
     if (wasTriggered('Space') || wasTriggered('Enter')) {
       this.confirmedPower = this.power;
+      this.enterPrecision();
+    }
+  }
+
+  private enterPrecision() {
+    this.phase = 'precision';
+    this.precisionElapsed = 0;
+    this.precisionResultElapsed = 0;
+    this.precisionResolved = false;
+    this.hud.clearPrompt();
+    this.hud.clearPower();
+    this.hud.showPrecisionMeter(0.5 - PRECISION_CLEAN_HALF_WIDTH, PRECISION_CLEAN_HALF_WIDTH * 2);
+  }
+
+  /** The sweep itself -- a plain triangle wave 0..1..0, not a sine, so the
+   * needle's own speed is constant (a sine wave eases near the ends,
+   * which would make the edges of the bar effectively easier to land on
+   * than the middle, undermining the clean zone sitting dead-center). */
+  private precisionSweepValue(elapsed: number): number {
+    const t = (elapsed % PRECISION_SWEEP_PERIOD) / PRECISION_SWEEP_PERIOD; // 0..1 across one full period
+    const phase = t < 0.5 ? t * 2 : 2 - t * 2; // 0->1 over the first half, 1->0 over the second
+    return phase;
+  }
+
+  private updatePrecision(dt: number) {
+    if (this.checkBallDisturbedDuringStance()) return;
+
+    if (!this.precisionResolved) {
+      this.precisionElapsed += dt;
+      const needle = this.precisionSweepValue(this.precisionElapsed);
+      this.hud.setPrecisionNeedle(needle);
+      const lockedByPlayer = wasTriggered('Space') || wasTriggered('Enter');
+      if (lockedByPlayer || this.precisionElapsed >= PRECISION_TIMEOUT) {
+        this.precisionLockedNeedle = needle;
+        this.resolvePrecision(lockedByPlayer);
+      }
+      return;
+    }
+
+    this.precisionResultElapsed += dt;
+    if (this.precisionResultElapsed >= PRECISION_RESULT_HOLD) {
+      this.hud.clearPrecisionMeter();
       this.enterSwinging();
     }
+  }
+
+  /** Computes and applies the actual deviation from how far `
+   * this.precisionLockedNeedle` landed outside the clean zone, then shows
+   * the result for a beat (updatePrecision's own PRECISION_RESULT_HOLD)
+   * before the swing actually fires. A clean lock applies no deviation at
+   * all -- confirmedAngle/confirmedPower stay exactly what the player
+   * dialed in, same as before this mechanic existed. */
+  private resolvePrecision(lockedByPlayer: boolean) {
+    this.precisionResolved = true;
+    this.precisionResultElapsed = 0;
+    this.audio.play('uiConfirm');
+
+    const missDistance = Math.max(0, Math.abs(this.precisionLockedNeedle - 0.5) - PRECISION_CLEAN_HALF_WIDTH);
+    const maxMissDistance = 0.5 - PRECISION_CLEAN_HALF_WIDTH;
+    const missFraction = maxMissDistance > 0 ? Math.min(1, missDistance / maxMissDistance) : 0;
+
+    if (missFraction <= 0) {
+      this.hud.showPrecisionResult('Clean hit!', '#4ade80');
+      return;
+    }
+
+    // Random magnitude/sign on top of the deterministic miss-based scale
+    // -- the same miss distance doesn't always cost the same amount, so a
+    // player can't learn "landing here always deviates exactly this much
+    // this way" and quietly compensate for it like a second predictable
+    // aim stick.
+    const randomScale = 0.7 + Math.random() * 0.6;
+    const sign = Math.random() < 0.5 ? -1 : 1;
+    const angleDeviation = missFraction * PRECISION_MAX_DEVIATION_RAD * randomScale * sign;
+    const powerLoss = missFraction * PRECISION_MAX_POWER_LOSS * (0.7 + Math.random() * 0.6);
+
+    this.confirmedAngle = wrapAngle(this.confirmedAngle + angleDeviation);
+    this.confirmedPower = Math.max(0.01, this.confirmedPower * (1 - powerLoss));
+
+    const label = lockedByPlayer
+      ? (missFraction > 0.6 ? 'Way off-center -- the putter tilted!' : 'Off-center -- a little tilt')
+      : 'Too slow -- the putter tilted!';
+    this.hud.showPrecisionResult(label, missFraction > 0.6 ? '#f87171' : '#facc15');
   }
 
   private enterSwinging() {
@@ -731,6 +856,7 @@ export class RoundController {
     this.aimDial.hide();
     this.hud.clearPrompt();
     this.hud.clearPower();
+    this.hud.clearPrecisionMeter();
     return true;
   }
 

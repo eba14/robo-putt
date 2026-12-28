@@ -112,6 +112,23 @@ renderer.toneMappingExposure = 1.2;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 app.appendChild(renderer.domElement);
 
+// A subtle vignette -- a pure CSS overlay, not a render-pipeline change
+// (direct lesson from this same session's earlier bloom pass: a WebGL
+// post-processing effect that looked fine in isolation still read as
+// "too much" once actually played with, and the fix cost real back-and-
+// forth to walk back). This is deliberately restrained -- barely
+// darkening the very corners -- so it adds a touch of depth/cinematic
+// framing (closer to the game's own promotional art) without fighting
+// the bright, cheerful look main.ts's tone-mapping comment (just below)
+// already commits to.
+const vignette = document.createElement('div');
+vignette.id = 'vignette';
+vignette.style.cssText = [
+  'position:absolute', 'inset:0', 'pointer-events:none', 'z-index:1',
+  'background:radial-gradient(ellipse at center, rgba(0,0,0,0) 55%, rgba(0,0,0,0.22) 100%)',
+].join(';');
+app.appendChild(vignette);
+
 // --- scene / sky -------------------------------------------------------
 const scene = new THREE.Scene();
 // A simple vertical sky gradient (top/bottom color) rather than a flat

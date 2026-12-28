@@ -17,6 +17,10 @@ export class HudPanel {
   private powerBarEl: HTMLElement;
   private powerFillEl: HTMLElement;
   private powerTextEl: HTMLElement;
+  private precisionBarEl: HTMLElement;
+  private precisionZoneEl: HTMLElement;
+  private precisionNeedleEl: HTMLElement;
+  private precisionTextEl: HTMLElement;
   private bannerEl: HTMLElement;
   private startScreenEl: HTMLElement;
   private holeIntroEl: HTMLElement;
@@ -47,6 +51,27 @@ export class HudPanel {
     this.powerTextEl = document.createElement('div');
     this.powerTextEl.className = 'hud-power-text';
     panel.appendChild(this.powerTextEl);
+
+    // The precision/steadiness meter -- a sweeping needle over a bar with
+    // a highlighted "clean" zone, shown between confirming power and the
+    // actual swing. Direct user request: the old aim+power flow always
+    // delivered exactly the direction/speed you dialed in, which reads as
+    // predictable/easy once a player works out one good line -- this adds
+    // one more real, timing-based skill check before the putt actually
+    // fires, same spirit as a classic golf-game swing meter.
+    this.precisionBarEl = document.createElement('div');
+    this.precisionBarEl.className = 'hud-precision-bar';
+    this.precisionZoneEl = document.createElement('div');
+    this.precisionZoneEl.className = 'hud-precision-zone';
+    this.precisionBarEl.appendChild(this.precisionZoneEl);
+    this.precisionNeedleEl = document.createElement('div');
+    this.precisionNeedleEl.className = 'hud-precision-needle';
+    this.precisionBarEl.appendChild(this.precisionNeedleEl);
+    panel.appendChild(this.precisionBarEl);
+
+    this.precisionTextEl = document.createElement('div');
+    this.precisionTextEl.className = 'hud-power-text';
+    panel.appendChild(this.precisionTextEl);
 
     this.bannerEl = document.createElement('div');
     this.bannerEl.id = 'hud-banner';
@@ -186,7 +211,7 @@ export class HudPanel {
       : 'Best: --';
     this.headerEl.innerHTML =
       `<div class="hud-title">${name} &ndash; Par ${par}</div>` +
-      `<div>Strokes: ${strokes}&nbsp;&nbsp;&nbsp;Time: ${minutes}:${seconds}</div>` +
+      `<div class="hud-stats">Strokes: ${strokes}&nbsp;&nbsp;&nbsp;Time: ${minutes}:${seconds}</div>` +
       (roundScoreLabel ? `<div class="hud-round">${roundScoreLabel}</div>` : '') +
       `<div class="hud-best">${bestLine}</div>`;
   }
@@ -210,6 +235,36 @@ export class HudPanel {
   clearPower() {
     this.powerBarEl.style.visibility = 'hidden';
     this.powerTextEl.style.visibility = 'hidden';
+  }
+
+  /** `cleanZoneStart`/`cleanZoneWidth` are both 0..1 fractions of the
+   * bar's own width -- drawn once per phase entry, the zone itself never
+   * moves mid-sweep. */
+  showPrecisionMeter(cleanZoneStart: number, cleanZoneWidth: number) {
+    this.precisionBarEl.style.visibility = 'visible';
+    this.precisionTextEl.style.visibility = 'visible';
+    this.precisionZoneEl.style.left = `${cleanZoneStart * 100}%`;
+    this.precisionZoneEl.style.width = `${cleanZoneWidth * 100}%`;
+    this.precisionTextEl.textContent = 'HOLD STEADY -- Enter/Space to lock the putter';
+  }
+
+  /** `needle` is the live sweep position, 0..1 across the bar. */
+  setPrecisionNeedle(needle: number) {
+    this.precisionNeedleEl.style.left = `${needle * 100}%`;
+  }
+
+  /** Shown for a brief beat right after the player locks (or the sweep
+   * times out) -- reads as "here's what that lock actually did," not just
+   * a silent cut straight to the swing animation. */
+  showPrecisionResult(text: string, color: string) {
+    this.precisionTextEl.textContent = text;
+    this.precisionTextEl.style.color = color;
+  }
+
+  clearPrecisionMeter() {
+    this.precisionBarEl.style.visibility = 'hidden';
+    this.precisionTextEl.style.visibility = 'hidden';
+    this.precisionTextEl.style.color = '';
   }
 
   showBanner(text: string, color: string) {

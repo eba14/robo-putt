@@ -192,16 +192,17 @@ describe('every hole\'s real obstacles survive their safe-size clamp unchanged',
           case 'ramp':
             break; // spawnRamp uses laneHalfWidth directly, no clamp involved
           case 'gate': {
-            // Matches spawnGate's own real call exactly -- ownSideGap=0,
-            // NOT the default (see safeObstacleLength's own comment on
-            // why): a gate is designed to reach the real wall on its own
-            // side (sealing that half of the lane shut), only its open
-            // side needs the ordinary MIN_OBSTACLE_GAP. Checking this
-            // against the same (shared, non-gate-aware) default branch's
-            // margin would report a real, working gate as "shrunk."
+            // Matches spawnObstacle's own real call exactly -- an
+            // authored minGap override (The Chicane's own single, full-
+            // width gate uses 0; The Dogleg's alternating pair still use
+            // the ordinary default) has to be read from the obstacle
+            // itself, not assumed to always be the default -- otherwise
+            // this check isn't actually verifying what hazards.ts will
+            // really do with THIS obstacle's own data.
             const lateralOffset = ob.lateralOffset ?? 0.15;
             const requested = ob.length ?? 0.15;
-            expect(safeObstacleLength(lateralOffset, requested, laneHalfWidth, MIN_OBSTACLE_GAP, 0), `${hole.name} gate length`).toBeCloseTo(requested, 9);
+            const minGap = ob.minGap ?? MIN_OBSTACLE_GAP;
+            expect(safeObstacleLength(lateralOffset, requested, laneHalfWidth, minGap), `${hole.name} gate length`).toBeCloseTo(requested, 9);
             break;
           }
           default: {
