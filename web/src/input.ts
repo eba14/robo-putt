@@ -12,6 +12,7 @@ import type { URDFRobot } from 'urdf-loader';
 import { type Hole, type BuiltHole, HOLES, STAGE_TEE_XY, BALL_SPAWN_Y, buildHole, teardownHole, defaultAimAngle } from './course';
 import {
   type Ball, ballSpeed, isSunk, powerToDistance, powerToSpeed, powerColor, sinkBall, spawnSinkVortex, applySandEffect,
+  BALL_FRICTION, BALL_LINEAR_DAMPING,
 } from './ball';
 import { SwingController, positionStance, computeStanceTransform } from './swing';
 import { HudPanel } from './hud';
@@ -609,6 +610,33 @@ export class RoundController {
     this.strokes += 1;
     this.hasMoved = false;
     this.prevBallXZ = null; // this stroke's flight hasn't started yet -- see the field's own comment
+    // A real, confirmed bug fixed here (direct user report: "after a
+    // sandtrap hit...the robot goes still and freezes the game"): a
+    // stroke that comes to rest INSIDE a sand trap leaves the ball's own
+    // collider friction/body linear damping set to the elevated sand
+    // values (applySandEffect, ball.ts) -- correctly so, while it's
+    // actually resting there. But this never got reset before the NEXT
+    // stroke's own launch velocity was applied, so a new shot taken from
+    // inside sand started already handicapped by sand-level drag from
+    // frame one, not the ordinary baseline updateSettling's own
+    // applySandEffect call would otherwise (re-)establish fresh. Against
+    // a small trap radius, that extra drag can be enough that a shot
+    // calibrated (via the power bar's own distance table, which assumes
+    // baseline friction) to easily clear the trap instead barely crawls
+    // and settles again -- STILL inside the same sand, now handicapped
+    // the exact same way for the stroke after that too, and so on: not
+    // an engine hang, but a real, repeatable "stuck in the trap no matter
+    // how hard I putt" trap a player would reasonably describe as a
+    // freeze. Resetting to baseline here means every new stroke starts
+    // from the same clean physics state regardless of where the last one
+    // ended, and updateSettling's own applySandEffect call re-applies the
+    // correct (possibly sand) values fresh on its very first frame if the
+    // ball is still actually sitting in sand -- this doesn't weaken sand
+    // at all, it just stops a stale leftover handicap from silently
+    // stacking onto a shot that hasn't even left the tee position yet.
+    this.ball.collider.setFriction(BALL_FRICTION);
+    this.ball.body.setLinearDamping(BALL_LINEAR_DAMPING);
+    this.wasInSand = false;
     this.audio.play('swingWhoosh');
 
     const direction: [number, number] = [Math.cos(this.confirmedAngle), Math.sin(this.confirmedAngle)];

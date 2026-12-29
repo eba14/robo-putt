@@ -3,13 +3,15 @@ import { HOLES, STAGE_TEE_XY, walkSegments, holeWorldPosition, resolvePathFracti
 import { safeObstacleLength, safeSandRadius, safeIslandRadius, safeWindmillBladeHalfLength, MIN_OBSTACLE_GAP } from '../../src/hazards';
 
 describe('HOLES roster', () => {
-  it('has exactly 9 holes', () => {
-    expect(HOLES.length).toBe(9);
+  it('has exactly 10 holes', () => {
+    expect(HOLES.length).toBe(10);
   });
 
-  // Rebalanced to a realistic 36-par round -- direct user request: no
-  // par-2 holes, exactly 2x par-3 / 5x par-4 / 2x par-5. Round total:
-  // 3+3+4+4+4+4+4+5+5 = 36 strokes.
+  // Rebalanced to a realistic 40-par round -- direct user request: no
+  // par-2 holes, exactly 2x par-3 / 6x par-4 / 2x par-5, after inserting
+  // a new 10th hole (The Sweep) directly before The Finale so The Finale
+  // always stays the LAST hole. Round total:
+  // 3+4+4+4+4+5+4+3+4+5 = 40 strokes.
   it('every hole has a realistic par value (3–5)', () => {
     const EXPECTED_PARS: Record<string, number> = {
       'The Long Green': 3,
@@ -20,6 +22,7 @@ describe('HOLES roster', () => {
       'The Gauntlet': 5,
       'The Dogleg': 4,
       'Balancing Act': 3,
+      'The Sweep': 4,
       'The Finale': 5,
     };
     for (const hole of HOLES) {
@@ -27,12 +30,16 @@ describe('HOLES roster', () => {
     }
   });
 
-  it('round total par is 36, with exactly 2 par-3s, 5 par-4s, and 2 par-5s', () => {
+  it('The Finale is always the last hole', () => {
+    expect(HOLES[HOLES.length - 1].name).toBe('The Finale');
+  });
+
+  it('round total par is 40, with exactly 2 par-3s, 6 par-4s, and 2 par-5s', () => {
     const total = HOLES.reduce((sum, h) => sum + h.par, 0);
-    expect(total).toBe(36);
+    expect(total).toBe(40);
     const countByPar = (par: number) => HOLES.filter((h) => h.par === par).length;
     expect(countByPar(3)).toBe(2);
-    expect(countByPar(4)).toBe(5);
+    expect(countByPar(4)).toBe(6);
     expect(countByPar(5)).toBe(2);
   });
 
@@ -203,6 +210,25 @@ describe('every hole\'s real obstacles survive their safe-size clamp unchanged',
             const requested = ob.length ?? 0.15;
             const minGap = ob.minGap ?? MIN_OBSTACLE_GAP;
             expect(safeObstacleLength(lateralOffset, requested, laneHalfWidth, minGap), `${hole.name} gate length`).toBeCloseTo(requested, 9);
+            break;
+          }
+          case 'slider': {
+            // Matches spawnSlider's own real call exactly -- it clamps
+            // length against BOTH of the sweep's extremes (the resting
+            // center AND the farthest swing-out point), taking the
+            // smaller of the two, not just one check the way a static
+            // wall/gate only ever needs (see spawnSlider's own comment
+            // for why both ends are the only two points that can ever be
+            // the tightest constraint). Both have to come back unclamped
+            // for this obstacle's authored size to actually be what
+            // The Sweep's own data says it should be.
+            const centerOffset = ob.lateralOffset ?? 0;
+            const sliderRange = ob.sliderRange ?? 0.2;
+            const requested = ob.length ?? 0.15;
+            const minGap = ob.minGap ?? MIN_OBSTACLE_GAP;
+            const farExtreme = Math.abs(centerOffset) + sliderRange;
+            expect(safeObstacleLength(centerOffset, requested, laneHalfWidth, minGap), `${hole.name} slider length @ center`).toBeCloseTo(requested, 9);
+            expect(safeObstacleLength(farExtreme, requested, laneHalfWidth, minGap), `${hole.name} slider length @ extreme`).toBeCloseTo(requested, 9);
             break;
           }
           default: {

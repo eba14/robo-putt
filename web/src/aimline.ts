@@ -24,8 +24,22 @@
  * direction pointer, not a distance preview.
  */
 import * as THREE from 'three';
+import { BALL_SPAWN_Y } from './coursePath';
 
-const STRIKE_HEIGHT = 0.035; // matches ball.py's STRIKE_HEIGHT (BALL_RADIUS + 0.015)
+// A real, confirmed source of the "the yellow arrow is sometimes a little
+// off to the side" report: this used to sit noticeably ABOVE the ball's
+// own resting center (0.035 vs the ball's real BALL_SPAWN_Y, ~0.023) --
+// same world X/Z as the ball always, so it was never actually
+// MISALIGNED, but a point sitting higher than the ball reads as
+// shifted sideways from plenty of real camera angles (basic parallax:
+// the higher a point sits above what it's meant to track, the more a
+// non-top-down view visually separates the two, and which direction it
+// drifts toward changes as the player orbits the camera -- matching
+// "sometimes," not "always," off). Pinned to the ball's own real height
+// instead of a separate hand-picked constant removes the gap at the
+// source rather than re-tuning a magic number that would only
+// coincidentally line up from one particular camera angle.
+const STRIKE_HEIGHT = BALL_SPAWN_Y;
 
 const AIM_LENGTH = 0.4; // slightly longer than the old line's 0.3 for legibility
 const HEAD_LENGTH = 0.09;

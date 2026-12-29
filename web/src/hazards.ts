@@ -591,6 +591,85 @@ function spawnGate(
   return { handles: [{ body, mesh, kinematicUpdater: update }] };
 }
 
+/** A real barrier that sweeps side-to-side ACROSS the lane on a fixed
+ * cycle, instead of sitting still (the plain wall) or moving straight up/
+ * down (spawnGate) -- genuinely new motion among this roster's obstacles,
+ * since the windmill's own motion is a rotation about a fixed point, not a
+ * translation. The ball has to either cross while the wall is swept away
+ * from its own path, or (if it's short enough relative to the gap it
+ * leaves) squeeze past the far end of it as it travels.
+ *
+ * Same kinematic-POSITION-based approach as spawnGate for the same reason
+ * (its motion reverses on a schedule, so something has to tell Rapier
+ * where it should be every step -- see spawnGate's own comment on why that
+ * needs registerKinematicUpdater rather than a constant velocity the way
+ * the windmill's spin can just be set once and left alone). A smooth
+ * sine sweep (not the gate's eased rise/plateau/drop) -- this obstacle's
+ * whole identity is continuous back-and-forth travel, not a hold-then-
+ * release, so there's no flat "resting" position worth easing toward.
+ *
+ * `length` is clamped against BOTH of the sweep's own extremes (the
+ * centered position and the farthest-out position it ever reaches), not
+ * just its resting offset the way a static wall only ever needs one
+ * check -- see the two `safeObstacleLength` calls below for why checking
+ * only one extreme isn't enough: the obstacle's own two safety ceilings
+ * (the "own side" ceiling, which shrinks as it swings OUT toward a side
+ * wall; the "open side" ceiling, which shrinks as it swings back IN
+ * toward center) move in opposite directions across the sweep, so the
+ * tightest real constraint is always at one of the two extremes, never
+ * in between -- confirmed algebraically (both ceilings are linear in the
+ * offset), not just assumed safe. */
+function spawnSlider(
+  world: RAPIER.World,
+  scene: THREE.Scene,
+  obPos: [number, number],
+  perp: [number, number],
+  laneAngle: number,
+  laneHalfWidth: number,
+  wallHeight: number,
+  centerOffset: number,
+  sliderRange: number,
+  requestedLength: number,
+  period: number,
+  phase: number,
+  minGap: number,
+): ObstacleResult {
+  const farExtreme = Math.abs(centerOffset) + sliderRange;
+  const lengthAtCenter = safeObstacleLength(centerOffset, requestedLength, laneHalfWidth, minGap);
+  const lengthAtFarExtreme = safeObstacleLength(farExtreme, requestedLength, laneHalfWidth, minGap);
+  const length = Math.min(lengthAtCenter, lengthAtFarExtreme);
+  const halfHeight = wallHeight / 2;
+  const rotation = yawQuaternion(laneAngle);
+
+  const offsetAt = (elapsedSeconds: number) => {
+    const cyclePos = (elapsedSeconds / period + phase) % 1;
+    return centerOffset + Math.sin(cyclePos * Math.PI * 2) * sliderRange;
+  };
+  const posAt = (offset: number): [number, number] => [obPos[0] + perp[0] * offset, obPos[1] + perp[1] * offset];
+
+  const [startX, startZ] = posAt(offsetAt(0));
+  const body = world.createRigidBody(
+    RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(startX, halfHeight, startZ).setRotation(rotation),
+  );
+  world.createCollider(RAPIER.ColliderDesc.cuboid(0.03, halfHeight, length).setFriction(0.4).setRestitution(0.4), body);
+
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.06, halfHeight * 2, length * 2), WALL_OBSTACLE_MATERIAL);
+  mesh.position.set(startX, halfHeight, startZ);
+  mesh.quaternion.set(rotation.x, rotation.y, rotation.z, rotation.w);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  trackBody(body, mesh);
+
+  const update = (elapsedSeconds: number) => {
+    const [x, z] = posAt(offsetAt(elapsedSeconds));
+    body.setNextKinematicTranslation({ x, y: halfHeight, z });
+  };
+  registerKinematicUpdater(update);
+
+  return { handles: [{ body, mesh, kinematicUpdater: update }] };
+}
+
 /** Direct port of hazards.py's spawn_obstacle dispatch. `obPos` is the
  * obstacle's (x, y) placement, already resolved from its "at" fraction by
  * course.ts's caller. */
@@ -622,6 +701,13 @@ export function spawnObstacle(
         world, scene, obPos, perp, laneAngle, laneHalfWidth, wallHeight,
         obstacle.lateralOffset ?? 0, obstacle.length ?? laneHalfWidth * 0.8,
         obstacle.period ?? 3, obstacle.dutyCycle ?? 0.5, obstacle.phase ?? 0,
+        obstacle.minGap ?? MIN_OBSTACLE_GAP,
+      );
+    case 'slider':
+      return spawnSlider(
+        world, scene, obPos, perp, laneAngle, laneHalfWidth, wallHeight,
+        obstacle.lateralOffset ?? 0, obstacle.sliderRange ?? 0.2,
+        obstacle.length ?? 0.15, obstacle.period ?? 2.5, obstacle.phase ?? 0,
         obstacle.minGap ?? MIN_OBSTACLE_GAP,
       );
     default: {

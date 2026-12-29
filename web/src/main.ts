@@ -252,15 +252,36 @@ const DAY_PROFILE = {
   sunColor: 0xfff4e0, sunIntensity: 3.6,
   skyColor: 0xcfe8ff, groundColor: 0x4a6a3e, skyIntensity: 1.15,
   bgTop: '#bfe3ff', bgBottom: '#eaf6ff',
-  fogColor: 0xdcefff,
+  fogColor: 0xdcefff, fogNear: 15, fogFar: 85,
   exposure: 1.2,
+  envIntensity: 1.0,
 };
+// A real, confirmed gap fixed here (direct user report: night mode
+// "doesn't actually feel like night time"): the ORIGINAL profile only
+// ever dimmed the sun/hemisphere lights -- a real change, but every PBR
+// material in the scene also picks up constant, fixed-brightness ambient
+// light from `scene.environment` (main.ts's own RoomEnvironment PMREM,
+// set up once and never touched by day/night at all), so grass/water/
+// wood kept reading as fully, evenly lit regardless of how dark the
+// "sun" got, confirmed directly from a side-by-side screenshot (the sky
+// went convincingly dark, the whole foreground stayed essentially
+// daytime-bright). Two real additions beyond the original light-only
+// approach: `environmentIntensity` (a genuine Scene-level scalar THREE
+// added specifically for this -- scaling the environment map's
+// contribution without hand-editing every material's own envMapIntensity,
+// the exact "fragile, re-derive it everywhere" trap this file's own
+// comment above already avoided for direct lighting) dims that fixed
+// ambient way down; and a much shorter fog `far` distance, so the course
+// fades into real darkness a real, visible distance out instead of
+// staying clearly visible all the way to the far mountains -- night
+// should mean "can't see far," not just "slightly dimmer, same visibility."
 const NIGHT_PROFILE = {
-  sunColor: 0xaac4ff, sunIntensity: 0.55,
-  skyColor: 0x18234a, groundColor: 0x0c1a12, skyIntensity: 0.4,
+  sunColor: 0xaac4ff, sunIntensity: 0.35,
+  skyColor: 0x18234a, groundColor: 0x0c1a12, skyIntensity: 0.12,
   bgTop: '#050a1c', bgBottom: '#131c36',
-  fogColor: 0x0a1226,
-  exposure: 0.85,
+  fogColor: 0x0a1226, fogNear: 4, fogFar: 26,
+  exposure: 0.4,
+  envIntensity: 0.12,
 };
 
 function applyDayNight(isNight: boolean) {
@@ -271,8 +292,12 @@ function applyDayNight(isNight: boolean) {
   sky.groundColor.setHex(p.groundColor);
   sky.intensity = p.skyIntensity;
   scene.background = makeSkyGradient(p.bgTop, p.bgBottom);
-  (scene.fog as THREE.Fog).color.setHex(p.fogColor);
+  const fog = scene.fog as THREE.Fog;
+  fog.color.setHex(p.fogColor);
+  fog.near = p.fogNear;
+  fog.far = p.fogFar;
   renderer.toneMappingExposure = p.exposure;
+  scene.environmentIntensity = p.envIntensity;
 }
 
 const SUN_ICON_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#ffb84d" stroke-width="2" stroke-linecap="round">
@@ -314,6 +339,54 @@ nightToggle.addEventListener('click', () => {
 refreshNightToggle();
 app.appendChild(nightToggle);
 applyDayNight(isNight);
+
+// --- instructions sidebar ----------------------------------------------
+// Direct user request: an in-game "how do I play this" reference a
+// player can open themselves, instead of everything living only in a
+// README they'd never see. A plain slide-out panel (same "just DOM/CSS
+// over the canvas" approach every other HUD piece in this project
+// already uses, see hud.ts's own module comment) rather than a new
+// overlay/modal system -- one more toggleable button next to the
+// existing night toggle, nothing structurally new.
+const HELP_ICON_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#f0f0eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="9.5" />
+  <path d="M9.3 9.2a2.7 2.7 0 1 1 3.9 2.4c-.9.5-1.2 1-1.2 1.9" />
+  <circle cx="12" cy="17" r="0.1" fill="#f0f0eb" />
+</svg>`;
+
+const helpToggle = document.createElement('button');
+helpToggle.id = 'help-toggle';
+helpToggle.type = 'button';
+helpToggle.innerHTML = HELP_ICON_SVG;
+helpToggle.setAttribute('aria-label', 'How to play');
+helpToggle.title = 'How to play';
+app.appendChild(helpToggle);
+
+const helpPanel = document.createElement('div');
+helpPanel.id = 'help-panel';
+helpPanel.innerHTML = `
+  <h2>How to Play</h2>
+  <h3>Aiming</h3>
+  <p>Left/Right arrows (or drag the dial) to aim, Enter/Space to confirm.</p>
+  <h3>Power</h3>
+  <p>Up/Down arrows to set power, Enter/Space to putt.</p>
+  <h3>Steady the putter</h3>
+  <p>A needle sweeps a bar right before the shot fires -- lock it (Enter/Space) inside the green zone for a clean hit. Miss the zone and the shot drifts a little; the sweep also times out on its own if you wait too long.</p>
+  <h3>Camera</h3>
+  <p>Drag to orbit, scroll to zoom, right-drag to pan -- free to look around any time.</p>
+  <h3>Hazards</h3>
+  <p><strong>Sand</strong> drags your ball hard, especially right as you enter or try to escape it -- a bigger trap bites harder. <strong>Windmills</strong> and <strong>gates</strong> rotate/rise on their own timer -- watch for the gap. <strong>Ramps</strong> launch the ball if you're carrying enough speed.</p>
+  <h3>Other</h3>
+  <p>M mutes/unmutes. The sun/moon button toggles day and night. Up to 10 strokes per hole before the round moves on.</p>
+`;
+app.appendChild(helpPanel);
+
+function setHelpOpen(open: boolean) {
+  helpPanel.classList.toggle('open', open);
+  helpToggle.setAttribute('aria-expanded', String(open));
+}
+helpToggle.addEventListener('click', () => setHelpOpen(!helpPanel.classList.contains('open')));
+setHelpOpen(false);
 
 // --- ground -- a darker, clumpier "rough" (see textures.ts), replacing
 // the earlier flat fill, mirroring generate_textures.py's rough_grass.png

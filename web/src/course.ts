@@ -472,11 +472,20 @@ export function buildHole(
       // the real peak instead of the shared default.
       const baseHeightFn = seg.terrain === 'slope' ? slopeHeight : bumpHeight;
       const amplitude = seg.terrainAmplitude;
+      const lean = seg.terrainLean;
+      // seg.terrainLean (see its own HoleSegment comment) offsets the `v`
+      // coordinate the base height function actually samples -- built as
+      // one combined closure with the existing amplitude override so
+      // either, both, or neither can be specified per segment without
+      // three near-duplicate branches here.
+      const heightFn = (amplitude !== undefined || lean !== undefined)
+        ? (u: number, v: number) => baseHeightFn(u, v - (lean ?? 0), amplitude)
+        : baseHeightFn;
       handles.push(
         ...buildHillySegment(
           world, scene, FAIRWAY_MATERIAL, WALL_MATERIAL,
           fairwayCenter, rad, segHalfLength, seg.laneHalfWidth, HILLY_WALL_HEIGHT, WALL_HEIGHT, wallOpts,
-          amplitude !== undefined ? (u: number, v: number) => baseHeightFn(u, v, amplitude) : baseHeightFn,
+          heightFn,
           amplitude,
         ),
       );

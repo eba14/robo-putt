@@ -162,6 +162,23 @@ const SAND_ENTRY_MAX_CUT = 0.5; // fraction lost at/above SAND_ENTRY_SPEED_FOR_M
 const SAND_REFERENCE_RADIUS = 0.15;
 const SAND_SIZE_FACTOR_MIN = 0.7;
 const SAND_SIZE_FACTOR_MAX = 1.5;
+// Direct user request: "it should always make the ball still the moment
+// that it leaves the sand...unless if the user didnt put too much
+// pressure on it" -- i.e. the DEFAULT read on exiting a trap should be
+// "the sand basically arrested it right at the edge," not "it pops back
+// out at full speed under ordinary friction again." A real exit cut,
+// shaped the OPPOSITE way from the entry one above: LOW exit speed (the
+// trap had already bled off most of a soft/moderate putt) gets cut hard,
+// close to a full stop; HIGH exit speed (a real, powerful hit that
+// punched all the way through) keeps most of what it had left, since
+// that's the explicit exception the user described. Applied once,
+// edge-triggered on the same wasInSand/isInSand transition the friction/
+// damping reset already uses, right before that reset -- so the ongoing
+// sand drag has already done its work by this point, this is just the
+// final "did it actually have enough left to escape clean" check.
+const SAND_EXIT_SPEED_FOR_MIN_CUT = 2.0; // m/s -- a hit at/above this speed is "too much pressure" to arrest
+const SAND_EXIT_MAX_CUT = 0.92; // fraction lost at a near-stationary exit -- reads as "stopped"
+const SAND_EXIT_MIN_CUT = 0.05; // fraction lost at/above SAND_EXIT_SPEED_FOR_MIN_CUT -- barely touched
 
 export function applySandEffect(
   ball: Ball,
@@ -183,6 +200,11 @@ export function applySandEffect(
     const cutFraction = Math.min(0.75, baseCutFraction * sizeFactor);
     ball.body.setLinvel({ x: v.x * (1 - cutFraction), y: v.y, z: v.z * (1 - cutFraction) }, true);
   } else if (wasInSand && !isInSand) {
+    const v = ball.body.linvel();
+    const speed = Math.hypot(v.x, v.z);
+    const t = Math.max(0, Math.min(1, speed / SAND_EXIT_SPEED_FOR_MIN_CUT));
+    const exitCutFraction = SAND_EXIT_MAX_CUT - (SAND_EXIT_MAX_CUT - SAND_EXIT_MIN_CUT) * t;
+    ball.body.setLinvel({ x: v.x * (1 - exitCutFraction), y: v.y, z: v.z * (1 - exitCutFraction) }, true);
     ball.collider.setFriction(BALL_FRICTION);
     ball.body.setLinearDamping(BALL_LINEAR_DAMPING);
   }

@@ -59,7 +59,7 @@ describe('updateHoleIfBetter', () => {
 
 describe('relativeParLabel', () => {
   it('formats even, over, and under par', () => {
-    expect(relativeParLabel(0)).toBe('E');
+    expect(relativeParLabel(0)).toBe('0');
     expect(relativeParLabel(3)).toBe('+3');
     expect(relativeParLabel(-2)).toBe('-2');
   });

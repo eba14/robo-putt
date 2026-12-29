@@ -117,7 +117,7 @@ export class HudPanel {
     this.startScreenEl.innerHTML = `
       <div class="start-card">
         <div class="start-title">ROBO-PUTT</div>
-        <div class="start-subtitle">9 holes, played by a real KUKA iiwa robot arm</div>
+        <div class="start-subtitle">10 holes, played by a real KUKA iiwa robot arm</div>
         <div class="start-controls">
           <div><span class="start-key">&larr; &rarr;</span> Aim</div>
           <div><span class="start-key">&uarr; &darr;</span> Power</div>

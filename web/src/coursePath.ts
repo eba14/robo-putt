@@ -16,7 +16,7 @@ import * as THREE from 'three';
 import { FAIRWAY_TOP_Y } from './geometry';
 
 export interface Obstacle {
-  shape?: 'island' | 'sand' | 'ramp' | 'windmill' | 'gate';
+  shape?: 'island' | 'sand' | 'ramp' | 'windmill' | 'gate' | 'slider';
   at: number; // 0..1 fraction of the WHOLE path's length
   lateralOffset?: number;
   length?: number;
@@ -61,6 +61,15 @@ export interface Obstacle {
   period?: number;
   dutyCycle?: number;
   phase?: number;
+  // 'slider' only -- see hazards.ts's spawnSlider. A real barrier that
+  // sweeps side-to-side ACROSS the lane on a fixed cycle instead of
+  // sitting still (the plain wall) or moving straight up/down (a gate):
+  // `lateralOffset` is where it sits at rest (its sweep's own center),
+  // `sliderRange` is how far it swings out from that center to either
+  // side (meters), and (like the gate) `period`/`phase` set the cycle
+  // length/start -- a full sine sweep, not a duty-cycle hold, so there's
+  // no separate `dutyCycle` for this shape.
+  sliderRange?: number;
 }
 
 export interface HoleSegment {
@@ -76,6 +85,15 @@ export interface HoleSegment {
   // codebase (BALL_SPAWN_Y, sink detection, tee/cup placement all stay
   // "the fairway top is flat" as before).
   terrainAmplitude?: number; // meters -- overrides terrain.ts's shared default peak height for THIS segment only
+  // 'hills'/'slope' only -- shifts which side of the lane the crest
+  // actually favors (terrain.ts's height functions sample a `v` across-
+  // lane coordinate in [-1,1]; this just offsets what `v` they're really
+  // evaluated at), so a chain of hilly segments can lean left, then
+  // right, then left again -- a real visual "weave" down the hole,
+  // distinct from a straight-down-the-middle bump pattern. Purely a
+  // terrain-height/shape change: never touches angleDeg, so it carries
+  // zero bend/corner-trim risk regardless of value.
+  terrainLean?: number;
 }
 
 export interface Hole {
@@ -219,8 +237,8 @@ export function cameraFraming(
   };
 }
 
-// --- the 9-hole roster --------------------------------------------------
-// Rebalanced for a realistic 36-par round (2x par-3, 5x par-4, 2x par-5 --
+// --- the 10-hole roster ---------------------------------------------------
+// Rebalanced for a realistic 40-par round (2x par-3, 6x par-4, 2x par-5 --
 // direct user request, no par-2 holes at all) after direct user feedback
 // that too many holes could be straight-shot in 1-2 strokes regardless of
 // their par label -- every hole below either gained a real decision point
@@ -235,8 +253,28 @@ export function cameraFraming(
 //   H6 7.0m windmills+slalom (lengthened):par 5 (was 4)
 //   H7 5.2m dogleg, timed gates:          par 4
 //   H8 3.1m single beam crossing:         par 3 (was 4, then 5)
-//   H9 8.5m full course, varied hills:    par 5
-// Round total: 3+4+4+4+4+5+4+3+5 = 36
+//   H9 4.5m sweeping sliders+bend+sand:   par 4 (NEW -- see below)
+//   H10 8.5m full course, varied hills:   par 5
+// Round total: 3+4+4+4+4+5+4+3+4+5 = 40
+//
+// H9 -- The Sweep is a new hole inserted directly before The Finale,
+// specifically so The Finale (this roster's own "greatest hits" closer)
+// always stays the LAST hole, same direct user request as the par-total
+// bump itself. Built around hazards.ts's new `spawnSlider` obstacle --
+// direct user request to "try the new obstacle ideas" -- a real barrier
+// that sweeps side-to-side ACROSS the lane on a fixed cycle, genuinely
+// distinct motion from every other obstacle in this roster (the windmill
+// rotates about a fixed point; the gate moves straight up/down; this is
+// the only one that translates across the lane's own width). Two sliders,
+// opposite phase, back to back -- not a single one -- so clearing the
+// first doesn't guarantee a free run at the second; each demands its own
+// separate timing read. A late sand bunker (not another wall, direct user
+// feedback earlier this session against repeating the same obstacle on
+// every hole touched in a pass) tests the final approach on its own. The
+// one mild bend (-10deg, same already-proven corner-trim machinery every
+// other bent hole here uses) keeps this hole from reading as a plain
+// straight shooting-gallery, without stacking a second major mechanic on
+// top of the sliders themselves.
 export const HOLES: Hole[] = [
   {
     // H1 -- The Long Green (easy, par 3, was par 2). Total 3.0m.
@@ -457,7 +495,56 @@ export const HOLES: Hole[] = [
     obstacles: [{ shape: 'sand', at: 0.2, radius: 0.09 }],
   },
   {
-    // H9 -- The Finale (hard, par 5). Total 8.5m, unchanged.
+    // H9 -- The Sweep (new, par 4). Total 4.5m. See this file's own
+    // roster-header comment above for the full rationale -- built around
+    // hazards.ts's new spawnSlider obstacle (a wall that sweeps side-to-
+    // side across the lane on a fixed cycle). Two sliders, dead-center
+    // (lateralOffset 0) on a 0.45 laneHalfWidth, opposite phase (0 and
+    // 0.5) so the second one's timing is never just a repeat of the
+    // first's -- a player who clears the first by waiting for it to swing
+    // away still has to read the second fresh. sliderRange 0.28 against a
+    // laneHalfWidth of 0.45 leaves a real passable gap on each extreme
+    // (own-side ceiling 0.45-0.28=0.17 at full swing) without ever
+    // reaching the lane's own perimeter wall; length 0.12 (half-extent,
+    // so 0.24m wide) stays safely under that ceiling at both the resting
+    // center AND the farthest swing-out point -- both checked directly in
+    // tests/unit/coursePath.test.ts's safe-size-clamp regression, not just
+    // assumed clear. A single mild bend (-10deg) on the final run into the
+    // green, same already-proven corner-trim geometry (course.ts) every
+    // other bent hole here already relies on -- this hole's own identity
+    // is the sliders, so only one small extra wrinkle near the cup, not a
+    // second major mechanic competing for attention. Sand (radius 0.13,
+    // dead-center on the lane, same convention as every other sand
+    // obstacle in this roster) tests the final approach once both
+    // sliders are behind the ball.
+    // Width held at a constant 0.45 straight through the bend (no step at
+    // that waypoint) -- a real anomaly turned up here by the automated
+    // trajectory audit (tests/physics/trajectoryAudit.test.ts) on an
+    // earlier version that narrowed to 0.42 right at the -10deg turn: a
+    // vertical-spike launch clipped something near that exact corner,
+    // 0.115m from the nearest modeled wall line, just outside this
+    // audit's own wall-proximity exclusion budget. Every bend elsewhere
+    // in this roster that pairs a width change with the SAME waypoint
+    // (Bank Shot, The Dogleg) was verified clean through this same audit
+    // already; rather than chase whether this was a genuine geometry bug
+    // or just a gap in the audit's own wall-line reconstruction for this
+    // specific new combination, removing the width step entirely (this
+    // hole's identity is the sliders, not this corner) sidesteps the
+    // question -- confirmed clean by re-running the audit after.
+    name: 'The Sweep', par: 4, radius: 0.06,
+    segments: [
+      { length: 1.6, angleDeg: 0, laneHalfWidth: 0.45 },
+      { length: 1.7, angleDeg: 0, laneHalfWidth: 0.45 },
+      { length: 1.2, angleDeg: -10, laneHalfWidth: 0.45 },
+    ],
+    obstacles: [
+      { shape: 'slider', at: 0.45, lateralOffset: 0, sliderRange: 0.28, length: 0.12, period: 2.4, phase: 0 },
+      { shape: 'slider', at: 0.60, lateralOffset: 0, sliderRange: 0.28, length: 0.12, period: 2.4, phase: 0.5 },
+      { shape: 'sand', at: 0.9, radius: 0.13 },
+    ],
+  },
+  {
+    // H10 -- The Finale (hard, par 5). Total 8.5m, unchanged.
     // The single hills segment (seg1, 1.7m) is now split into TWO shorter
     // collinear segments with DIFFERENT height functions -- a climb
     // (slopeHeight) into a short flurry of smaller bumps (bumpHeight) --
@@ -478,25 +565,35 @@ export const HOLES: Hole[] = [
     // Green's ramp shortcut, The Dogleg's timed gates), and cramming a
     // third right next to a moving part it has to avoid isn't worth the
     // risk of a second overlap nobody catches before it ships.
-    // Expanded per direct user request: 3 windmills (each a genuinely
-    // different rotation speed -- 1.6 "default", 2.4 "fast/snappy", 1.0
-    // "slow/lumbering", reusing the same `speed` field Gauntlet's own
-    // three windmills now vary by too) and 2 ramps (distinguished height/
-    // run: 0.16/0.05 vs a bigger 0.22/0.08), matching its own "greatest
-    // hits finale" identity -- the longest, most hazard-dense hole should
-    // actually feel like it, not repeat the same single windmill/ramp
-    // twice over a longer track. All five new/moved fractions land on
-    // flat (non-hills/slope) segments only, same constraint every ramp/
-    // windmill placement in this roster already respects, and are spaced
-    // comfortably apart along the path (checked against each windmill's
-    // own blade-sweep radius, not just eyeballed) so nothing overlaps a
-    // neighboring hazard the way an earlier pass's windmill-adjacent wall
-    // once did on this exact hole.
+    // 2 windmills (each a genuinely different rotation speed -- 1.6
+    // "default", 2.4 "fast/snappy", reusing the same `speed` field
+    // Gauntlet's own windmills vary by too -- direct user feedback: a
+    // 3rd windmill on this hole was one too many, 2 reads cleaner) and 2
+    // ramps (distinguished height/run: 0.16/0.05 vs a bigger 0.22/0.08),
+    // matching its own "greatest hits finale" identity.
+    // The hills stretch is now THREE shorter segments (same 1.7m total
+    // as before, just split finer) with alternating terrainLean --
+    // direct user request for "a slight left to right to left hill" --
+    // a real lateral weave down the fairway instead of a straight-down-
+    // the-middle bump pattern, and deliberately a DIFFERENT shape
+    // character from Rolling Hills' own slope->bump->slope (that hole
+    // varies height/rhythm; this one varies which side the crest leans
+    // toward) so the two hilly holes don't feel like repeats of each
+    // other. All collinear (0°) like before -- a lean/lateral change
+    // never touches angleDeg, so this carries zero bend/corner-trim risk
+    // regardless of how many segments it's split into.
+    // All obstacle fractions land on flat (non-hills/slope) segments
+    // only, same constraint every ramp/windmill placement in this roster
+    // already respects, and are spaced comfortably apart along the path
+    // (checked against each windmill's own blade-sweep radius, not just
+    // eyeballed) so nothing overlaps a neighboring hazard the way an
+    // earlier pass's windmill-adjacent wall once did on this exact hole.
     name: 'The Finale', par: 5, radius: 0.05,
     segments: [
       { length: 1.1, angleDeg: 0, laneHalfWidth: 0.55 },
-      { length: 0.9, angleDeg: 0, laneHalfWidth: 0.55, terrain: 'slope', terrainAmplitude: 0.12 },
-      { length: 0.8, angleDeg: 0, laneHalfWidth: 0.55, terrain: 'hills', terrainAmplitude: 0.08 },
+      { length: 0.6, angleDeg: 0, laneHalfWidth: 0.55, terrain: 'hills', terrainAmplitude: 0.09, terrainLean: -0.45 },
+      { length: 0.5, angleDeg: 0, laneHalfWidth: 0.55, terrain: 'hills', terrainAmplitude: 0.11, terrainLean: 0.45 },
+      { length: 0.6, angleDeg: 0, laneHalfWidth: 0.55, terrain: 'hills', terrainAmplitude: 0.09, terrainLean: -0.45 },
       { length: 1.6, angleDeg: 0, laneHalfWidth: 0.52 },
       { length: 1.5, angleDeg: -28, laneHalfWidth: 0.46 },
       { length: 1.6, angleDeg: 15, laneHalfWidth: 0.42 },
@@ -509,7 +606,6 @@ export const HOLES: Hole[] = [
       { shape: 'sand', at: 0.60, radius: 0.20 },
       { shape: 'windmill', at: 0.75, gapFraction: 0.5, speed: 2.4 },
       { shape: 'ramp', at: 0.82, horizontalRun: 0.16, height: 0.05 },
-      { shape: 'windmill', at: 0.93, gapFraction: 0.55, speed: 1.0 },
     ],
   },
 ];

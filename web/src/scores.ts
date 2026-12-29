@@ -63,12 +63,14 @@ export function updateHoleIfBetter(data: ScoreData, holeName: string, strokes: n
   return data;
 }
 
-/** "E" / "+N" / "-N" -- the compact relative-to-par label used throughout
+/** "0" / "+N" / "-N" -- the compact relative-to-par label used throughout
  * the HUD (per-hole summary rows, the live running score). Pulled out as
  * its own function so there's exactly one place that formatting lives,
- * instead of the same three-way ternary copy-pasted at every call site. */
+ * instead of the same three-way ternary copy-pasted at every call site.
+ * Direct user request: an exact par should read as "0", matching the
+ * -1/+1 style of every other value here, not golf's usual "E" shorthand. */
 export function relativeParLabel(diff: number): string {
-  return diff === 0 ? 'E' : diff > 0 ? `+${diff}` : `${diff}`;
+  return diff === 0 ? '0' : diff > 0 ? `+${diff}` : `${diff}`;
 }
 
 /** Real golf scoring language for the sunk-hole banner -- previously every

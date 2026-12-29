@@ -27,7 +27,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import { resolvePathFraction, walkSegments, HOLES as HOLES_DATA, STAGE_TEE_XY, BALL_RADIUS, type Hole } from '../../src/coursePath';
-import { safeObstacleLength, safeWindmillBladeHalfLength } from '../../src/hazards';
+import { safeObstacleLength, safeWindmillBladeHalfLength, MIN_OBSTACLE_GAP } from '../../src/hazards';
 
 // Real, confirmed (not assumed): every ES module `import` statement in a
 // file is hoisted and evaluated BEFORE any other top-level code in that
@@ -167,6 +167,30 @@ function obstacleExclusionZones(hole: Hole): { position: [number, number]; radiu
       const { position, laneHalfWidth } = resolvePathFraction(hole.segments, STAGE_TEE_XY, ob.at);
       const bladeHalfLength = safeWindmillBladeHalfLength(laneHalfWidth * (ob.gapFraction ?? 0.55), laneHalfWidth);
       zones.push({ position, radius: bladeHalfLength + 0.03 });
+    } else if (ob.shape === 'slider') {
+      // A slider (hazards.ts's spawnSlider, The Sweep's new obstacle) is
+      // a real kinematic-position collider continuously sweeping side-to-
+      // side across the lane -- a legitimate bounce off it, at any point
+      // along its travel, is exactly as real and timing-dependent as a
+      // windmill blade clip, not a bug. Sized from the SAME center +
+      // sliderRange + length math spawnSlider itself uses for the
+      // obstacle's own farthest physical reach (not guessed), as a single
+      // circular zone around its anchor point -- a real overestimate
+      // along the lane's own length (the slider never actually moves that
+      // direction), but a harmless, deliberately conservative one: this
+      // obstacle only exists on The Sweep, well clear of every other real
+      // hazard there, so a slightly oversized exclusion here can't mask
+      // an unrelated anomaly anywhere else in this audit.
+      const { position, laneHalfWidth } = resolvePathFraction(hole.segments, STAGE_TEE_XY, ob.at);
+      const centerOffset = ob.lateralOffset ?? 0;
+      const sliderRange = ob.sliderRange ?? 0.2;
+      const minGap = ob.minGap ?? MIN_OBSTACLE_GAP;
+      const farExtreme = Math.abs(centerOffset) + sliderRange;
+      const length = Math.min(
+        safeObstacleLength(centerOffset, ob.length ?? 0.15, laneHalfWidth, minGap),
+        safeObstacleLength(farExtreme, ob.length ?? 0.15, laneHalfWidth, minGap),
+      );
+      zones.push({ position, radius: farExtreme + length + 0.03 });
     }
   }
   return zones;
