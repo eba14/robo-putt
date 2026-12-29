@@ -2,11 +2,11 @@ name: Deploy to GitHub Pages
 
 # The game lives in web/ (a Vite app), not the repo root -- every step
 # below runs with that as its working directory. Builds on every push to
-# master and publishes straight to Pages; no separate gh-pages branch, no
+# main and publishes straight to Pages; no separate gh-pages branch, no
 # manual build-and-copy step to remember before a release.
 on:
   push:
-    branches: [master]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
