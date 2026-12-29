@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { HOLES, STAGE_TEE_XY, walkSegments, holeWorldPosition, resolvePathFraction, cameraFraming } from '../../src/coursePath';
-import { safeObstacleLength, safeSandRadius, safeIslandRadius, safeWindmillBladeHalfLength, MIN_OBSTACLE_GAP } from '../../src/hazards';
+import { safeObstacleLength, safeSandRadius, safeIslandRadius, safeWindmillBladeHalfLength, safeBumperRadius, safeWindRadius, MIN_OBSTACLE_GAP } from '../../src/hazards';
 
 describe('HOLES roster', () => {
   it('has exactly 10 holes', () => {
@@ -9,20 +9,20 @@ describe('HOLES roster', () => {
 
   // Rebalanced to a realistic 40-par round -- direct user request: no
   // par-2 holes, exactly 2x par-3 / 6x par-4 / 2x par-5, after inserting
-  // a new 10th hole (The Sweep) directly before The Finale so The Finale
+  // a new 10th hole (Side to Side) directly before The Finale so The Finale
   // always stays the LAST hole. Round total:
   // 3+4+4+4+4+5+4+3+4+5 = 40 strokes.
   it('every hole has a realistic par value (3–5)', () => {
     const EXPECTED_PARS: Record<string, number> = {
       'The Long Green': 3,
       'Bank Shot': 4,
-      'The Chicane': 4,
+      'Zigzag Lane': 4,
       'Rolling Hills': 4,
-      'Island Green': 4,
-      'The Gauntlet': 5,
-      'The Dogleg': 4,
+      'Island Cove': 4,
+      'Gauntlet Run': 5,
+      'Dogleg Boomerang': 4,
       'Balancing Act': 3,
-      'The Sweep': 4,
+      'Side to Side': 4,
       'The Finale': 5,
     };
     for (const hole of HOLES) {
@@ -84,11 +84,11 @@ describe('HOLES roster', () => {
   });
 
   it('a hole with two cross-lane walls flanking a windmill puts them on OPPOSITE sides (a real slalom, not a hazard a player can skip by hugging one edge)', () => {
-    // Direct regression for a confirmed design bug: The Gauntlet's two
+    // Direct regression for a confirmed design bug: Gauntlet Run's two
     // walls originally both had the same positive lateralOffset, so a
     // ball could just stay on the untouched side the entire way and
     // never have to engage the windmill at all.
-    const hole = HOLES.find((h) => h.name === 'The Gauntlet')!;
+    const hole = HOLES.find((h) => h.name === 'Gauntlet Run')!;
     const walls = (hole.obstacles ?? []).filter((o) => !o.shape); // the default case is a cross-lane wall
     expect(walls.length).toBeGreaterThanOrEqual(2);
     const signs = walls.map((w) => Math.sign(w.lateralOffset ?? 0));
@@ -138,14 +138,14 @@ describe('HOLES roster', () => {
     expect(hole1.obstacles![0].lateralOffset ?? 0).toBe(0); // centered, not off to a side
   });
 
-  it('the holes designed around a bend (Bank Shot, Chicane, Island Green, The Gauntlet, Dogleg, Finale) actually bend', () => {
+  it('the holes designed around a bend (Bank Shot, Zigzag Lane, Island Cove, Gauntlet Run, Dogleg Boomerang, Finale) actually bend', () => {
     // Rolling Hills (4) and Balancing Act (8, formerly "The Beam") are
     // deliberately straight, multi-segment holes -- the extra segments
     // exist for the hilly interior / the narrow-crossing structure, not
     // a turn. Only assert "must bend" for the holes whose whole identity
-    // IS the bend (Island Green's real U-shape/hairpin and The
-    // Gauntlet's own revamp both added real turns).
-    for (const name of ['Bank Shot', 'The Chicane', 'Island Green', 'The Gauntlet', 'The Dogleg', 'The Finale']) {
+    // IS the bend (Island Cove's real U-shape/hairpin and Gauntlet Run's
+    // own revamp both added real turns).
+    for (const name of ['Bank Shot', 'Zigzag Lane', 'Island Cove', 'Gauntlet Run', 'Dogleg Boomerang', 'The Finale']) {
       const hole = HOLES.find((h) => h.name === name)!;
       const distinctAngles = new Set(hole.segments.map((s) => s.angleDeg));
       expect(distinctAngles.size, `${name} should have more than one heading`).toBeGreaterThan(1);
@@ -191,6 +191,29 @@ describe('every hole\'s real obstacles survive their safe-size clamp unchanged',
             expect(safeIslandRadius(requested, laneHalfWidth), `${hole.name} island radius`).toBeCloseTo(requested, 9);
             break;
           }
+          case 'bumper': {
+            const requested = ob.radius ?? 0.06;
+            const lateralOffset = ob.lateralOffset ?? 0;
+            expect(safeBumperRadius(requested, laneHalfWidth, lateralOffset), `${hole.name} bumper radius`).toBeCloseTo(requested, 9);
+            break;
+          }
+          case 'wind': {
+            // Deliberately safeWindRadius, not safeSandRadius -- see that
+            // function's own comment: a wind zone has no collider, so it
+            // doesn't reserve MIN_OBSTACLE_GAP the way a real obstacle
+            // does. Balancing Act's own beam (0.13 laneHalfWidth, exactly
+            // MIN_OBSTACLE_GAP) is the regression case this guards --
+            // using safeSandRadius here would make this assertion fail
+            // for exactly the hole this obstacle was requested for.
+            const requested = ob.radius ?? 0.2;
+            expect(safeWindRadius(requested, laneHalfWidth), `${hole.name} wind radius`).toBeCloseTo(requested, 9);
+            break;
+          }
+          case 'turntable': {
+            const requested = ob.radius ?? 0.15;
+            expect(safeIslandRadius(requested, laneHalfWidth), `${hole.name} turntable radius`).toBeCloseTo(requested, 9);
+            break;
+          }
           case 'windmill': {
             const requested = laneHalfWidth * (ob.gapFraction ?? 0.55);
             expect(safeWindmillBladeHalfLength(requested, laneHalfWidth), `${hole.name} windmill blade`).toBeCloseTo(requested, 9);
@@ -200,9 +223,9 @@ describe('every hole\'s real obstacles survive their safe-size clamp unchanged',
             break; // spawnRamp uses laneHalfWidth directly, no clamp involved
           case 'gate': {
             // Matches spawnObstacle's own real call exactly -- an
-            // authored minGap override (The Chicane's own single, full-
-            // width gate uses 0; The Dogleg's alternating pair still use
-            // the ordinary default) has to be read from the obstacle
+            // authored minGap override (Zigzag Lane's own single, full-
+            // width gate uses 0; Dogleg Boomerang's alternating pair still
+            // use the ordinary default) has to be read from the obstacle
             // itself, not assumed to always be the default -- otherwise
             // this check isn't actually verifying what hazards.ts will
             // really do with THIS obstacle's own data.
@@ -221,7 +244,7 @@ describe('every hole\'s real obstacles survive their safe-size clamp unchanged',
             // for why both ends are the only two points that can ever be
             // the tightest constraint). Both have to come back unclamped
             // for this obstacle's authored size to actually be what
-            // The Sweep's own data says it should be.
+            // Side to Side's own data says it should be.
             const centerOffset = ob.lateralOffset ?? 0;
             const sliderRange = ob.sliderRange ?? 0.2;
             const requested = ob.length ?? 0.15;
@@ -250,7 +273,7 @@ describe('walkSegments', () => {
   });
 
   it('produces one more waypoint than there are segments', () => {
-    const hole = HOLES[6]; // The Dogleg, 2 segments
+    const hole = HOLES[6]; // Dogleg Boomerang, 2 segments
     const { waypoints } = walkSegments(hole.segments, STAGE_TEE_XY);
     expect(waypoints.length).toBe(hole.segments.length + 1);
   });
@@ -282,7 +305,7 @@ describe('holeWorldPosition', () => {
 
 describe('resolvePathFraction', () => {
   it('resolves t=0 to the tee and t=1 to the cup', () => {
-    const hole = HOLES[6]; // The Dogleg
+    const hole = HOLES[6]; // Dogleg Boomerang
     const atStart = resolvePathFraction(hole.segments, STAGE_TEE_XY, 0);
     const atEnd = resolvePathFraction(hole.segments, STAGE_TEE_XY, 1);
     expect(atStart.position[0]).toBeCloseTo(STAGE_TEE_XY[0], 6);
@@ -293,7 +316,7 @@ describe('resolvePathFraction', () => {
   });
 
   it('a mid-fraction on a bent hole lands on one of its actual segments, not the straight-line chord', () => {
-    const hole = HOLES[6]; // The Dogleg -- a sharp bend, chord != path
+    const hole = HOLES[6]; // Dogleg Boomerang -- a sharp bend, chord != path
     const { angleRad } = resolvePathFraction(hole.segments, STAGE_TEE_XY, 0.25);
     // 0.25 of the total path (5.2m) is 1.3m in -- still within segment 0
     // (2.0m long), so the resolved angle must match segment 0's own

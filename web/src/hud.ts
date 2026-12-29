@@ -18,7 +18,6 @@ export class HudPanel {
   private powerFillEl: HTMLElement;
   private powerTextEl: HTMLElement;
   private precisionBarEl: HTMLElement;
-  private precisionZoneEl: HTMLElement;
   private precisionNeedleEl: HTMLElement;
   private precisionTextEl: HTMLElement;
   private bannerEl: HTMLElement;
@@ -53,17 +52,18 @@ export class HudPanel {
     panel.appendChild(this.powerTextEl);
 
     // The precision/steadiness meter -- a sweeping needle over a bar with
-    // a highlighted "clean" zone, shown between confirming power and the
-    // actual swing. Direct user request: the old aim+power flow always
-    // delivered exactly the direction/speed you dialed in, which reads as
-    // predictable/easy once a player works out one good line -- this adds
-    // one more real, timing-based skill check before the putt actually
-    // fires, same spirit as a classic golf-game swing meter.
+    // four concentric green/yellow/red/black bands, shown between
+    // confirming power and the actual swing. Direct user request: the old
+    // aim+power flow always delivered exactly the direction/speed you
+    // dialed in, which reads as predictable/easy once a player works out
+    // one good line -- this adds one more real, timing-based skill check
+    // before the putt actually fires, same spirit as a classic golf-game
+    // swing meter. The bands themselves are a plain CSS gradient (set
+    // directly in showPrecisionMeter) rather than separate overlay
+    // elements per band -- there's no need for more than one DOM node to
+    // paint four flat color stops.
     this.precisionBarEl = document.createElement('div');
     this.precisionBarEl.className = 'hud-precision-bar';
-    this.precisionZoneEl = document.createElement('div');
-    this.precisionZoneEl.className = 'hud-precision-zone';
-    this.precisionBarEl.appendChild(this.precisionZoneEl);
     this.precisionNeedleEl = document.createElement('div');
     this.precisionNeedleEl.className = 'hud-precision-needle';
     this.precisionBarEl.appendChild(this.precisionNeedleEl);
@@ -117,7 +117,7 @@ export class HudPanel {
     this.startScreenEl.innerHTML = `
       <div class="start-card">
         <div class="start-title">ROBO-PUTT</div>
-        <div class="start-subtitle">10 holes, played by a real KUKA iiwa robot arm</div>
+        <div class="start-subtitle">10 holes, played by a real KUKA Iiwa robot arm</div>
         <div class="start-controls">
           <div><span class="start-key">&larr; &rarr;</span> Aim</div>
           <div><span class="start-key">&uarr; &darr;</span> Power</div>
@@ -237,14 +237,34 @@ export class HudPanel {
     this.powerTextEl.style.visibility = 'hidden';
   }
 
-  /** `cleanZoneStart`/`cleanZoneWidth` are both 0..1 fractions of the
-   * bar's own width -- drawn once per phase entry, the zone itself never
-   * moves mid-sweep. */
-  showPrecisionMeter(cleanZoneStart: number, cleanZoneWidth: number) {
+  /** `greenHalf`/`yellowHalf`/`redHalf` are all half-widths FROM the bar's
+   * own center (0.5), same convention input.ts's PRECISION_*_HALF_WIDTH
+   * constants use -- beyond `redHalf`, out to the bar's own edge, is the
+   * black band. Drawn once per phase entry as a plain hard-stop CSS
+   * gradient (symmetric both sides of center) -- the zones themselves
+   * never move mid-sweep, only the needle does. */
+  showPrecisionMeter(greenHalf: number, yellowHalf: number, redHalf: number) {
     this.precisionBarEl.style.visibility = 'visible';
     this.precisionTextEl.style.visibility = 'visible';
-    this.precisionZoneEl.style.left = `${cleanZoneStart * 100}%`;
-    this.precisionZoneEl.style.width = `${cleanZoneWidth * 100}%`;
+    const left = (half: number) => `${(0.5 - half) * 100}%`;
+    const right = (half: number) => `${(0.5 + half) * 100}%`;
+    const stops = [
+      `#1a1a1a 0%`,
+      `#1a1a1a ${left(redHalf)}`,
+      `#dc2626 ${left(redHalf)}`,
+      `#dc2626 ${left(yellowHalf)}`,
+      `#facc15 ${left(yellowHalf)}`,
+      `#facc15 ${left(greenHalf)}`,
+      `#4ade80 ${left(greenHalf)}`,
+      `#4ade80 ${right(greenHalf)}`,
+      `#facc15 ${right(greenHalf)}`,
+      `#facc15 ${right(yellowHalf)}`,
+      `#dc2626 ${right(yellowHalf)}`,
+      `#dc2626 ${right(redHalf)}`,
+      `#1a1a1a ${right(redHalf)}`,
+      `#1a1a1a 100%`,
+    ];
+    this.precisionBarEl.style.background = `linear-gradient(to right, ${stops.join(', ')})`;
     this.precisionTextEl.textContent = 'HOLD STEADY -- Enter/Space to lock the putter';
   }
 

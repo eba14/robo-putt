@@ -275,13 +275,20 @@ const DAY_PROFILE = {
 // fades into real darkness a real, visible distance out instead of
 // staying clearly visible all the way to the far mountains -- night
 // should mean "can't see far," not just "slightly dimmer, same visibility."
+// Direct user follow-up: the first real-night-feel pass (exposure 0.4,
+// envIntensity 0.12) swung too far the other way -- "don't make dark mode
+// too dark." Brightened across the board (exposure/envIntensity/
+// sunIntensity/skyIntensity all up, fog pushed further out so the course
+// isn't swallowed a few meters out) while keeping every one of these
+// still clearly, meaningfully darker than DAY_PROFILE's own values --
+// still unmistakably night, just not near-unplayable-dark.
 const NIGHT_PROFILE = {
-  sunColor: 0xaac4ff, sunIntensity: 0.35,
-  skyColor: 0x18234a, groundColor: 0x0c1a12, skyIntensity: 0.12,
-  bgTop: '#050a1c', bgBottom: '#131c36',
-  fogColor: 0x0a1226, fogNear: 4, fogFar: 26,
-  exposure: 0.4,
-  envIntensity: 0.12,
+  sunColor: 0xaac4ff, sunIntensity: 0.55,
+  skyColor: 0x202d58, groundColor: 0x16281c, skyIntensity: 0.22,
+  bgTop: '#0a1430', bgBottom: '#1c2a4a',
+  fogColor: 0x101c34, fogNear: 7, fogFar: 42,
+  exposure: 0.65,
+  envIntensity: 0.25,
 };
 
 function applyDayNight(isNight: boolean) {

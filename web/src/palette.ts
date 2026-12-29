@@ -50,3 +50,33 @@ export const GATE_CAUTION_YELLOW = 0xd9a520;
 // marks this one as "a deliberate thing to bank off of," the same
 // at-a-glance-different principle GATE_CAUTION_YELLOW was added for.
 export const BANK_WALL_TERRACOTTA = 0xb5542a;
+
+// A real, confirmed object-class confusion, direct user feedback ("we need
+// to be distinct about our objects"): the slider (hazards.ts's spawnSlider,
+// a barrier that sweeps side-to-side across the lane) used to share this
+// exact WALL_OBSTACLE_MATERIAL/BANK_WALL_TERRACOTTA tone with the plain
+// static bank-shot wall -- two obstacles with completely different
+// behavior (one never moves, the other continuously sweeps) reading as
+// the same object at a glance. A cool, saturated blue -- distinct from the
+// gate's caution yellow, the bank wall's terracotta, AND the water
+// shader's own WATER_BLUE (a lighter, more turquoise tone, so this never
+// reads as "a piece of water") -- marks a slider as its own category.
+export const SLIDER_BLUE = 0x2f5fd6;
+
+// A pale, breezy cyan-white for the wind zone -- direct user request,
+// "especially for a hole like Balancing Act." Deliberately light/airy
+// (not a saturated hazard color like sand's tan or the gate's caution
+// yellow) since wind isn't a thing you can bump into, just a zone that
+// nudges the ball -- the pale tint plus its own chevron streaks (see
+// hazards.ts's spawnWind) read as "a current of air moving through here,"
+// not another solid obstacle.
+export const WIND_ZONE_CYAN = 0xcdeef0;
+
+// Two alternating wedge colors for the turntable -- direct user request,
+// "a small rotating turntable section." A flat, single-color disc
+// spinning in place is nearly impossible to read as moving at a glance
+// (no visual landmark to track); alternating pie-wedge colors (the same
+// reason a literal lazy-susan or roulette wheel is never one solid
+// color) make the rotation itself legible.
+export const TURNTABLE_WEDGE_A = 0xd9a520; // reuses the gate's own caution-yellow tone -- "a moving part," same family
+export const TURNTABLE_WEDGE_B = 0x8e7a3a; // a darker, muted companion tone for the alternating wedge

@@ -53,7 +53,7 @@ const CLIPPER_SCALE = 1e6; // Clipper requires integer coordinates; this file wo
 
 import * as palette from './palette';
 import { makeFairwayTexture } from './textures';
-import { spawnObstacle, spawnIslandMound, spawnBeamWater, type SandZone } from './hazards';
+import { spawnObstacle, spawnIslandMound, spawnBeamWater, type SandZone, type WindZone } from './hazards';
 import { type CleanupHandle, yawQuaternion, addStaticBox, addStaticBoxColliderOnly, FAIRWAY_TOP_Y } from './geometry';
 import { buildHillySegment, bumpHeight, slopeHeight } from './terrain';
 import { spawnScenery, type LaneRect } from './scenery';
@@ -112,6 +112,26 @@ export interface BuiltHole {
   radius: number;
   handles: CleanupHandle[];
   hazardZones: SandZone[];
+  windZones: WindZone[];
+}
+
+/** The exact same heightFn-closure logic the hills/slope segment-building
+ * loop below already used inline, factored out so the obstacle loop
+ * further down can build the IDENTICAL closure for a slider that lands on
+ * a hills/slope segment (direct user request: "can the sliders not
+ * extend to the curved greens sides too" -- a slider sweeping across a
+ * leaning hill needs to follow that exact same height function, not a
+ * second, hand-rederived approximation that could quietly drift out of
+ * sync with the real terrain). Returns undefined for a flat segment --
+ * callers treat that as "no terrain, use the ordinary flat Y." */
+function segmentHeightFn(seg: HoleSegment): ((u: number, v: number) => number) | undefined {
+  if (seg.terrain !== 'hills' && seg.terrain !== 'slope') return undefined;
+  const baseHeightFn = seg.terrain === 'slope' ? slopeHeight : bumpHeight;
+  const amplitude = seg.terrainAmplitude;
+  const lean = seg.terrainLean;
+  return (amplitude !== undefined || lean !== undefined)
+    ? (u: number, v: number) => baseHeightFn(u, v - (lean ?? 0), amplitude)
+    : baseHeightFn;
 }
 
 export function buildHole(
@@ -122,6 +142,7 @@ export function buildHole(
 ): BuiltHole {
   const handles: CleanupHandle[] = [];
   const hazardZones: SandZone[] = [];
+  const windZones: WindZone[] = [];
   const wallOpts = { friction: WALL_FRICTION, restitution: WALL_RESTITUTION };
 
   // Scope constraint (see terrain.ts): hills/slope terrain is only ever
@@ -145,8 +166,19 @@ export function buildHole(
   // the fairway/walls below so the mound's own water sits furthest back
   // in the draw/placement order.
   if (hole.elevated) {
+    // Mask now respects each segment's own `walls` field instead of
+    // blanket-enabling every segment -- direct user request for Island
+    // Green: "remove one of the barriers near the water so a water hazard
+    // can actually happen there." Previously every segment here was
+    // walls:true (the decorative elevated water was real-looking but the
+    // ball could never actually reach it), so this is a no-op for every
+    // hole that still keeps every segment walled; it only changes
+    // anything once a hole actually authors a walls:false segment while
+    // elevated, same mask logic the hasWaterHazard path below already
+    // used correctly from the start.
+    const walledMask = hole.segments.map((s) => s.walls !== false);
     handles.push(
-      ...spawnIslandMound(scene, waypoints, hole.segments, hole.segments.map(() => true), WALL_HEIGHT, true),
+      ...spawnIslandMound(scene, waypoints, hole.segments, walledMask, WALL_HEIGHT, true),
     );
   }
 
@@ -470,23 +502,15 @@ export function buildHole(
       // function, plus the SAME scale passed through as peakAmplitude so
       // buildHillySegment's own vertex-color tint stays calibrated to
       // the real peak instead of the shared default.
-      const baseHeightFn = seg.terrain === 'slope' ? slopeHeight : bumpHeight;
       const amplitude = seg.terrainAmplitude;
-      const lean = seg.terrainLean;
-      // seg.terrainLean (see its own HoleSegment comment) offsets the `v`
-      // coordinate the base height function actually samples -- built as
-      // one combined closure with the existing amplitude override so
-      // either, both, or neither can be specified per segment without
-      // three near-duplicate branches here.
-      const heightFn = (amplitude !== undefined || lean !== undefined)
-        ? (u: number, v: number) => baseHeightFn(u, v - (lean ?? 0), amplitude)
-        : baseHeightFn;
+      const heightFn = segmentHeightFn(seg)!; // isHillySegment already guarantees this segment returns a real closure, not undefined
       handles.push(
         ...buildHillySegment(
           world, scene, FAIRWAY_MATERIAL, WALL_MATERIAL,
           fairwayCenter, rad, segHalfLength, seg.laneHalfWidth, HILLY_WALL_HEIGHT, WALL_HEIGHT, wallOpts,
           heightFn,
           amplitude,
+          hasWallsHere,
         ),
       );
     } else {
@@ -1279,7 +1303,14 @@ export function buildHole(
       handles.push(...spawnBeamWater(scene, a, b, seg.laneHalfWidth, clearanceHalfWidth, endNeighborHalfWidths));
     }
   }
-  if (hole.hasWaterHazard) {
+  // `&& !hole.elevated` -- an elevated hole (Island Green) already builds
+  // its own mound above, keyed off `elevated` specifically; a hole could
+  // in principle set both flags (hasWaterHazard purely changes the OOB
+  // splash message/sound in input.ts, independent of which mound path
+  // built the visuals), and without this guard that would silently
+  // double-build the same mound geometry, two overlapping slope meshes
+  // z-fighting against each other.
+  if (hole.hasWaterHazard && !hole.elevated) {
     const walledMask = hole.segments.map((s) => s.walls !== false);
     handles.push(...spawnIslandMound(scene, waypoints, hole.segments, walledMask, WALL_HEIGHT, false));
   }
@@ -1291,11 +1322,21 @@ export function buildHole(
   // actually lands on (a bent hole's obstacles orient to their own local
   // segment, not one global lane angle).
   for (const obstacle of hole.obstacles ?? []) {
-    const { position, angleRad, laneHalfWidth } = resolvePathFraction(hole.segments, teeXY, obstacle.at);
+    const { position, angleRad, laneHalfWidth, segmentLocalU, terrain, terrainAmplitude, terrainLean } =
+      resolvePathFraction(hole.segments, teeXY, obstacle.at);
     const perp: [number, number] = [-Math.sin(angleRad), Math.cos(angleRad)];
-    const result = spawnObstacle(world, scene, obstacle, position, perp, angleRad, laneHalfWidth, WALL_HEIGHT);
+    // Only matters for 'slider' (see spawnSlider's own comment) -- built
+    // from the exact same segmentHeightFn the hills/slope segment loop
+    // above already uses, via a throwaway HoleSegment carrying just the
+    // three terrain fields this fraction's own real segment had, so a
+    // slider landing on a hills/slope segment follows the IDENTICAL
+    // height function the ball itself is actually rolling on, not a
+    // second, hand-rederived approximation.
+    const heightFn = segmentHeightFn({ length: 0, angleDeg: 0, laneHalfWidth, terrain, terrainAmplitude, terrainLean });
+    const result = spawnObstacle(world, scene, obstacle, position, perp, angleRad, laneHalfWidth, WALL_HEIGHT, heightFn, segmentLocalU);
     handles.push(...result.handles);
     if (result.hazardZone) hazardZones.push(result.hazardZone);
+    if (result.windZone) windZones.push(result.windZone);
   }
 
   // Cup -- visual only, no collider; sink detection is a plain distance+
@@ -1360,7 +1401,7 @@ export function buildHole(
     ));
   }
 
-  return { holeXY, teeXY, radius: hole.radius, handles, hazardZones };
+  return { holeXY, teeXY, radius: hole.radius, handles, hazardZones, windZones };
 }
 
 /** Tears down everything build_hole spawned -- direct counterpart to

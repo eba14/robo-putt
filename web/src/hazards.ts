@@ -77,9 +77,35 @@ export function safeSandRadius(requestedRadius: number, laneHalfWidth: number, m
   return clampSafeSize(requestedRadius, 0.05, maxRadius);
 }
 
+/** 'wind' only -- deliberately NOT safeSandRadius. Sand/islands/bumpers
+ * all reserve MIN_OBSTACLE_GAP because they're real physical obstacles a
+ * player needs a guaranteed way AROUND; a wind zone has no collider at
+ * all, so there's nothing to go around -- reserving that same gap would
+ * make it degenerate on a narrow lane (confirmed directly: Balancing
+ * Act's own beam, the hole this was requested for BY NAME, has a 0.13
+ * laneHalfWidth exactly equal to MIN_OBSTACLE_GAP, which would clamp any
+ * requested wind radius down to the 0.05 floor regardless of what's
+ * authored). Only a small fixed visual margin (not a gameplay gap) so
+ * the disc doesn't render past the lane's own perimeter wall. */
+export function safeWindRadius(requestedRadius: number, laneHalfWidth: number): number {
+  return clampSafeSize(requestedRadius, 0.05, laneHalfWidth - 0.01);
+}
+
 export function safeWindmillBladeHalfLength(requestedHalfLength: number, laneHalfWidth: number, minGap = MIN_OBSTACLE_GAP): number {
   const maxHalfLength = laneHalfWidth - minGap;
   return clampSafeSize(requestedHalfLength, 0.05, maxHalfLength);
+}
+
+/** 'bumper' only -- unlike safeIslandRadius/safeSandRadius (both always
+ * centered on the lane, so only `laneHalfWidth` itself matters), a bumper
+ * can sit off-center (deliberately tucked toward the inside of a bend),
+ * so its own ceiling has to subtract `lateralOffset` too -- otherwise an
+ * off-center bumper's far edge could reach straight through the lane's
+ * own perimeter wall on that side, the exact bug class safeObstacleLength
+ * was first written to prevent for the plain wall obstacle. */
+export function safeBumperRadius(requestedRadius: number, laneHalfWidth: number, lateralOffset: number, minGap = MIN_OBSTACLE_GAP): number {
+  const maxRadius = laneHalfWidth - Math.abs(lateralOffset) - minGap;
+  return clampSafeSize(requestedRadius, 0.03, maxRadius);
 }
 
 export interface SandZone {
@@ -87,9 +113,24 @@ export interface SandZone {
   radius: number;
 }
 
+/** 'wind' only -- same "no collider, a live per-step zone check instead"
+ * shape sand's own hazardZone already established, direct user request
+ * ("especially for a hole like Balancing Act" -- a real sideways push
+ * while crossing a precarious beam). `direction` is a real unit vector
+ * (world XY/layout plane) the ball gets nudged toward every physics step
+ * it spends inside the zone; `strength` is that nudge's own acceleration
+ * (m/s^2) -- see ball.ts's applyWindEffect for how it's actually applied. */
+export interface WindZone {
+  center: [number, number];
+  radius: number;
+  direction: [number, number];
+  strength: number;
+}
+
 export interface ObstacleResult {
   handles: CleanupHandle[];
   hazardZone?: SandZone;
+  windZone?: WindZone;
 }
 
 const ISLAND_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.ISLAND_ROCK, roughness: 0.9 });
@@ -106,6 +147,11 @@ const SHORE_ROCK_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.SHOR
 // as a disconnected/broken wall segment across many rounds of otherwise-
 // correct perimeter geometry fixes.
 const WALL_OBSTACLE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.BANK_WALL_TERRACOTTA, roughness: 0.8 });
+// A dedicated material for the slider -- see palette.ts's own SLIDER_BLUE
+// comment: direct user feedback that sharing the plain wall's own
+// terracotta made a continuously-sweeping hazard read as the same object
+// as one that never moves at all.
+const SLIDER_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.SLIDER_BLUE, roughness: 0.5, metalness: 0.2 });
 const WATER_BARRIER_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WATER_BARRIER_BROWN, roughness: 0.85 });
 
 /**
@@ -250,6 +296,44 @@ export function makeWaterMaterial(amplitudeScale = 1): THREE.ShaderMaterial {
   });
 }
 
+/** A round static bumper post, placed near a bend -- direct user request
+ * for "round/triangular corners which allow the ball to bounce well"
+ * (Bank Shot, The Gauntlet) and, more emphatically, "round corners...like
+ * a boomerang" (The Dogleg). A cylinder, not a flat wall: a ball coming
+ * in at almost any angle deflects off a curved surface in a smooth,
+ * predictable arc, rather than the harsh, angle-sensitive ricochet a flat
+ * wall or sharp perimeter corner gives. Reuses spawnIsland's exact
+ * cylinder-collider/cylinder-mesh pattern (already proven safe) with the
+ * same safeIslandRadius clamp -- this is a plain static post, there's no
+ * new geometry class here, just a different place to put one and the
+ * bank-wall's own WALL_OBSTACLE_MATERIAL (already established in
+ * palette.ts as "a deliberate thing to bank off of") instead of the
+ * island's rock texture. */
+function spawnBumper(
+  world: RAPIER.World,
+  scene: THREE.Scene,
+  obPos: [number, number],
+  perp: [number, number],
+  laneHalfWidth: number,
+  lateralOffset: number,
+  requestedRadius: number,
+): ObstacleResult {
+  const radius = safeBumperRadius(requestedRadius, laneHalfWidth, lateralOffset);
+  const position: [number, number] = [obPos[0] + perp[0] * lateralOffset, obPos[1] + perp[1] * lateralOffset];
+  const height = 0.09; // a touch under the perimeter wall's own 0.1 -- a stout post, not a wall segment
+  const bodyDesc = RAPIER.RigidBodyDesc.fixed().setTranslation(position[0], height / 2, position[1]);
+  const body = world.createRigidBody(bodyDesc);
+  world.createCollider(RAPIER.ColliderDesc.cylinder(height / 2, radius).setFriction(0.3).setRestitution(0.5), body);
+
+  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, height, 20), WALL_OBSTACLE_MATERIAL);
+  mesh.position.set(position[0], height / 2, position[1]);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+
+  return { handles: [{ body, mesh }] };
+}
+
 function spawnIsland(world: RAPIER.World, scene: THREE.Scene, position: [number, number], laneHalfWidth: number, requestedRadius: number): ObstacleResult {
   const radius = safeIslandRadius(requestedRadius, laneHalfWidth);
   const bodyDesc = RAPIER.RigidBodyDesc.fixed().setTranslation(position[0], 0.06, position[1]);
@@ -293,6 +377,74 @@ function spawnSand(
   scene.add(mesh);
 
   return { handles: [{ mesh }], hazardZone: { center: position, radius } };
+}
+
+// m/s^2 -- tuned conservatively against Balancing Act's own narrow 0.13
+// half-width beam: strong enough to meaningfully curve a shot crossing at
+// a typical putt speed, not so strong that no aim adjustment can
+// compensate for it regardless of skill.
+export const DEFAULT_WIND_STRENGTH = 0.4;
+
+const WIND_MATERIAL = new THREE.MeshStandardMaterial({
+  color: palette.WIND_ZONE_CYAN, roughness: 0.6, transparent: true, opacity: 0.4,
+});
+const WIND_CHEVRON_MATERIAL = new THREE.MeshStandardMaterial({
+  color: palette.WIND_ZONE_CYAN, roughness: 0.3, transparent: true, opacity: 0.9,
+});
+const WIND_CHEVRON_COUNT = 3;
+
+/** A real, continuous sideways push -- direct user request, "especially
+ * for a hole like Balancing Act." No collider at all, same "live per-step
+ * position check" shape spawnSand's own hazardZone already uses (ball.ts's
+ * applyWindEffect is the actual force-application side of this, called
+ * every settling frame same as applySandEffect). The visual is two
+ * layers: a pale, translucent disc marking the zone's own real extent
+ * (safeSandRadius-clamped, same centered-zone footprint sand already
+ * uses), and a short row of flat chevron arrows pointing `direction` --
+ * the disc alone gives no cue at all about which way it actually pushes,
+ * so the arrows are the only part of this hazard that reads as
+ * directional rather than just "a tinted patch of grass." */
+function spawnWind(
+  scene: THREE.Scene,
+  position: [number, number],
+  direction: [number, number],
+  requestedRadius: number,
+  laneHalfWidth: number,
+  strength: number,
+): ObstacleResult {
+  const radius = safeWindRadius(requestedRadius, laneHalfWidth);
+  const handles: CleanupHandle[] = [];
+
+  const discMesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, 0.002, 32), WIND_MATERIAL);
+  discMesh.position.set(position[0], 0.006, position[1]); // a touch above sand's own 0.005 -- never z-fights a sand patch sharing the same spot
+  discMesh.receiveShadow = true;
+  scene.add(discMesh);
+  handles.push({ mesh: discMesh });
+
+  const yaw = Math.atan2(direction[1], direction[0]);
+  const chevronQuat = yawQuaternion(yaw);
+  const chevronLen = Math.min(radius * 0.5, 0.05);
+  const chevronHalfWidth = chevronLen * 0.6;
+  const chevronGeometry = new THREE.BufferGeometry();
+  chevronGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array([
+    chevronLen, 0, 0,
+    -chevronLen * 0.4, 0, chevronHalfWidth,
+    -chevronLen * 0.4, 0, -chevronHalfWidth,
+  ]), 3));
+  chevronGeometry.setIndex([0, 1, 2]);
+  chevronGeometry.computeVertexNormals();
+
+  const perpToDir: [number, number] = [-direction[1], direction[0]];
+  for (let i = 0; i < WIND_CHEVRON_COUNT; i++) {
+    const spread = (i - (WIND_CHEVRON_COUNT - 1) / 2) * (radius * 0.6);
+    const mesh = new THREE.Mesh(chevronGeometry, WIND_CHEVRON_MATERIAL);
+    mesh.position.set(position[0] + perpToDir[0] * spread, 0.008, position[1] + perpToDir[1] * spread);
+    mesh.quaternion.set(chevronQuat.x, chevronQuat.y, chevronQuat.z, chevronQuat.w);
+    scene.add(mesh);
+    handles.push({ mesh });
+  }
+
+  return { handles, windZone: { center: position, radius, direction, strength } };
 }
 
 /**
@@ -499,6 +651,70 @@ function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [numbe
   return { handles: [{ body: postBody, mesh: postMesh }, { mesh: hubMesh }, { body: bladeBody, mesh: bladeMesh }] };
 }
 
+const TURNTABLE_WEDGES = 8;
+const TURNTABLE_MATERIAL = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, side: THREE.DoubleSide });
+
+/** A real, flat rotating disc flush with the fairway -- direct user
+ * request, "a small rotating turntable section." Unlike `bumper` (a post
+ * to carom OFF) the ball rolls ON TOP of this one: a kinematic-velocity
+ * body, same spin-forever mechanism spawnWindmill's own blade already
+ * uses, with real friction against the ball so it actually picks up some
+ * of the disc's own spin, not just a decorative prop underfoot. Alternating
+ * vertex-colored pie wedges (the same per-vertex-color technique terrain.ts's
+ * height tint already establishes) -- a single flat color spinning in
+ * place gives the eye nothing to track, so the wedges are what actually
+ * make the rotation legible. DoubleSide, same pragmatic call every other
+ * hand-built fan/wedge mesh in this file already makes, rather than
+ * hand-verifying this winding too. */
+function spawnTurntable(
+  world: RAPIER.World,
+  scene: THREE.Scene,
+  position: [number, number],
+  laneHalfWidth: number,
+  requestedRadius: number,
+  speed = 1.2,
+): ObstacleResult {
+  const radius = safeIslandRadius(requestedRadius, laneHalfWidth);
+  const height = 0.012; // thin -- flush with the fairway, not a raised dais
+  // The collider's TOP face (centerY + height/2) has to land exactly at
+  // FAIRWAY_TOP_Y, matching the fairway's own real top surface -- a real,
+  // confirmed bug class this codebase already fixed once for the ramp
+  // and the hills heightfield (two nearly-coincident static colliders at
+  // slightly different heights reading as an unexplained bounce/spike at
+  // the boundary where a ball crosses from one onto the other). Centering
+  // at FAIRWAY_TOP_Y + height/2 (this disc's own half-height ABOVE the
+  // surface instead of straddling it) would have left its top face a
+  // full `height` too high -- a real seam, not a flush transition.
+  const centerY = FAIRWAY_TOP_Y - height / 2;
+
+  const body = world.createRigidBody(RAPIER.RigidBodyDesc.kinematicVelocityBased().setTranslation(position[0], centerY, position[1]));
+  world.createCollider(RAPIER.ColliderDesc.cylinder(height / 2, radius).setFriction(0.6), body);
+  body.setAngvel({ x: 0, y: speed, z: 0 }, true);
+
+  const positions: number[] = [];
+  const colors: number[] = [];
+  const colorA = new THREE.Color(palette.TURNTABLE_WEDGE_A);
+  const colorB = new THREE.Color(palette.TURNTABLE_WEDGE_B);
+  for (let i = 0; i < TURNTABLE_WEDGES; i++) {
+    const a0 = (i / TURNTABLE_WEDGES) * Math.PI * 2;
+    const a1 = ((i + 1) / TURNTABLE_WEDGES) * Math.PI * 2;
+    positions.push(0, 0, 0, Math.cos(a0) * radius, 0, Math.sin(a0) * radius, Math.cos(a1) * radius, 0, Math.sin(a1) * radius);
+    const c = i % 2 === 0 ? colorA : colorB;
+    colors.push(c.r, c.g, c.b, c.r, c.g, c.b, c.r, c.g, c.b);
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(colors), 3));
+  geometry.computeVertexNormals();
+  const mesh = new THREE.Mesh(geometry, TURNTABLE_MATERIAL);
+  mesh.position.set(position[0], centerY, position[1]);
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  trackBody(body, mesh);
+
+  return { handles: [{ body, mesh }] };
+}
+
 const GATE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.GATE_CAUTION_YELLOW, roughness: 0.55, metalness: 0.15 });
 
 function smoothstep01(t: number): number {
@@ -633,6 +849,17 @@ function spawnSlider(
   period: number,
   phase: number,
   minGap: number,
+  // Direct user request: "can the sliders not extend to the curved
+  // [leaning hills] sides too" -- a slider sweeping across a hills/slope
+  // segment needs to follow that segment's OWN real height function as
+  // its lateral offset changes each frame, not sit at one fixed flat Y
+  // the whole time. `heightFn`/`segmentLocalU` are course.ts's own
+  // segmentHeightFn output and resolvePathFraction's segmentLocalU --
+  // undefined/0 (the defaults) reproduces the exact previous flat-Y
+  // behavior byte-for-byte, so every existing slider on ordinary flat
+  // ground is completely unaffected.
+  heightFn?: (u: number, v: number) => number,
+  segmentLocalU = 0,
 ): ObstacleResult {
   const farExtreme = Math.abs(centerOffset) + sliderRange;
   const lengthAtCenter = safeObstacleLength(centerOffset, requestedLength, laneHalfWidth, minGap);
@@ -646,15 +873,27 @@ function spawnSlider(
     return centerOffset + Math.sin(cyclePos * Math.PI * 2) * sliderRange;
   };
   const posAt = (offset: number): [number, number] => [obPos[0] + perp[0] * offset, obPos[1] + perp[1] * offset];
+  // `v` -- the same across-lane coordinate terrain.ts's own heightFn
+  // sampling already uses ([-1,1] over the full laneHalfWidth) -- a
+  // slider's offset can exceed laneHalfWidth is never true BY the safe-
+  // size clamp above, but clamped anyway as real defensive margin against
+  // a future authored sliderRange this clamp doesn't itself bound.
+  const yAt = (offset: number): number => {
+    if (!heightFn) return halfHeight;
+    const v = Math.max(-1, Math.min(1, offset / laneHalfWidth));
+    return halfHeight + heightFn(segmentLocalU, v);
+  };
 
-  const [startX, startZ] = posAt(offsetAt(0));
+  const startOffset = offsetAt(0);
+  const [startX, startZ] = posAt(startOffset);
+  const startY = yAt(startOffset);
   const body = world.createRigidBody(
-    RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(startX, halfHeight, startZ).setRotation(rotation),
+    RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(startX, startY, startZ).setRotation(rotation),
   );
   world.createCollider(RAPIER.ColliderDesc.cuboid(0.03, halfHeight, length).setFriction(0.4).setRestitution(0.4), body);
 
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.06, halfHeight * 2, length * 2), WALL_OBSTACLE_MATERIAL);
-  mesh.position.set(startX, halfHeight, startZ);
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.06, halfHeight * 2, length * 2), SLIDER_MATERIAL);
+  mesh.position.set(startX, startY, startZ);
   mesh.quaternion.set(rotation.x, rotation.y, rotation.z, rotation.w);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
@@ -662,8 +901,9 @@ function spawnSlider(
   trackBody(body, mesh);
 
   const update = (elapsedSeconds: number) => {
-    const [x, z] = posAt(offsetAt(elapsedSeconds));
-    body.setNextKinematicTranslation({ x, y: halfHeight, z });
+    const offset = offsetAt(elapsedSeconds);
+    const [x, z] = posAt(offset);
+    body.setNextKinematicTranslation({ x, y: yAt(offset), z });
   };
   registerKinematicUpdater(update);
 
@@ -682,10 +922,23 @@ export function spawnObstacle(
   laneAngle: number,
   laneHalfWidth: number,
   wallHeight: number,
+  // Only 'slider' actually consumes these (see spawnSlider's own
+  // comment) -- every other shape ignores them, same as every shape
+  // already ignores `wallHeight` when it doesn't need it.
+  heightFn?: (u: number, v: number) => number,
+  segmentLocalU = 0,
 ): ObstacleResult {
   switch (obstacle.shape) {
     case 'island':
       return spawnIsland(world, scene, obPos, laneHalfWidth, obstacle.radius ?? 0.15);
+    case 'bumper':
+      return spawnBumper(world, scene, obPos, perp, laneHalfWidth, obstacle.lateralOffset ?? 0, obstacle.radius ?? 0.06);
+    case 'wind': {
+      const direction: [number, number] = [perp[0] * (obstacle.windDirSign ?? 1), perp[1] * (obstacle.windDirSign ?? 1)];
+      return spawnWind(scene, obPos, direction, obstacle.radius ?? 0.2, laneHalfWidth, obstacle.windStrength ?? DEFAULT_WIND_STRENGTH);
+    }
+    case 'turntable':
+      return spawnTurntable(world, scene, obPos, laneHalfWidth, obstacle.radius ?? 0.15, obstacle.speed ?? 1.2);
     case 'sand':
       return spawnSand(scene, obPos, laneAngle, laneHalfWidth, obstacle.radius ?? 0.2, obstacle.sandShape ?? 'circle');
     case 'ramp':
@@ -709,6 +962,7 @@ export function spawnObstacle(
         obstacle.lateralOffset ?? 0, obstacle.sliderRange ?? 0.2,
         obstacle.length ?? 0.15, obstacle.period ?? 2.5, obstacle.phase ?? 0,
         obstacle.minGap ?? MIN_OBSTACLE_GAP,
+        heightFn, segmentLocalU,
       );
     default: {
       // A cross-lane bank-shot wall.

@@ -41,7 +41,7 @@ describe('corner wall miter never fires on the inner (concave) side of a bend', 
   it("hole 7's real 0deg->88deg turn: the inner side's t1 is negative, the outer side's is positive", () => {
     // The exact case hand-traced to find this bug -- locks the real
     // numbers in as a permanent regression, not just the general rule.
-    const hole = HOLES.find((h) => h.name === 'The Dogleg')!;
+    const hole = HOLES.find((h) => h.name === 'Dogleg Boomerang')!;
     const { waypoints } = walkSegments(hole.segments, STAGE_TEE_XY);
     const wp = waypoints[1];
     const [prevSeg, nextSeg] = hole.segments;
@@ -90,7 +90,7 @@ describe('the corner-infill floor patch always fully covers p1 and p2 (no bridge
   const JOIN_HALF_EXTENT_PAD = 0.02; // matches course.ts exactly
 
   it("hole 7's real inner-side p1/p2 sit inside the patch, comfortably closer than the outer side's rejected miter point", () => {
-    const hole = HOLES.find((h) => h.name === 'The Dogleg')!;
+    const hole = HOLES.find((h) => h.name === 'Dogleg Boomerang')!;
     const { waypoints } = walkSegments(hole.segments, STAGE_TEE_XY);
     const wp = waypoints[1];
     const [prevSeg, nextSeg] = hole.segments;
@@ -130,7 +130,7 @@ describe('the corner-infill floor patch always fully covers p1 and p2 (no bridge
 
 // Direct regression for a real, confirmed bug (user screenshot + report:
 // "the ball spikes up and out to the side if hit hard instead of
-// forward" on The Chicane, right where this pass added slope terrain):
+// forward" on Zigzag Lane, right where this pass added slope terrain):
 // the corner-infill floor fan's own collider is an AXIS-ALIGNED bounding
 // box -- harmless overlap next to a flat neighbor (same flat height
 // either way), but a genuine conflict next to a hills/slope segment,
@@ -161,7 +161,7 @@ describe('the corner-infill floor fan skips its own collider next to a hills/slo
   });
 
   it('a bend between two ordinary flat segments is NOT flagged (no unnecessary collider loss)', () => {
-    const hole = HOLES.find((h) => h.name === 'The Dogleg')!;
+    const hole = HOLES.find((h) => h.name === 'Dogleg Boomerang')!;
     expect(neighborIsSloped(hole.segments[0], hole.segments[1])).toBe(false);
   });
 

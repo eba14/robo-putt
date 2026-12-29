@@ -12,7 +12,7 @@ import type { URDFRobot } from 'urdf-loader';
 import { type Hole, type BuiltHole, HOLES, STAGE_TEE_XY, BALL_SPAWN_Y, buildHole, teardownHole, defaultAimAngle } from './course';
 import {
   type Ball, ballSpeed, isSunk, powerToDistance, powerToSpeed, powerColor, sinkBall, spawnSinkVortex, applySandEffect,
-  BALL_FRICTION, BALL_LINEAR_DAMPING,
+  applyWindEffect, BALL_FRICTION, BALL_LINEAR_DAMPING,
 } from './ball';
 import { SwingController, positionStance, computeStanceTransform } from './swing';
 import { HudPanel } from './hud';
@@ -177,12 +177,30 @@ type Phase = 'title' | 'intro' | 'aim' | 'power' | 'precision' | 'swinging' | 's
 // direction/speed dialed in, which a player can solve once and repeat --
 // "the default direction and speed ranges are kind of obvious and easy."
 // One more real, timing-based read before the putt fires: a needle sweeps
-// a bar; locking it inside the clean zone fires the putt true, locking it
+// a bar; locking it inside the green zone fires the putt true, locking it
 // outside deviates the actual shot by an amount that scales with how far
 // off the lock was -- same genre as a classic golf-game swing meter, built
-// from scratch here (nothing like it existed in this file before).
+// from scratch here (nothing like it existed in this file before). Direct
+// follow-up user feedback that the original single-clean-zone version
+// felt "a bit too easy" once learned: the bar now shows four real,
+// concentric bands (green/yellow/red/black, see hud.ts's
+// showPrecisionMeter), and which way the shot actually drifts is no
+// longer a coin flip -- it follows which SIDE of center the lock landed
+// on (see resolvePrecision), a real, learnable relationship instead of
+// "the same miss distance could still go either direction."
 const PRECISION_SWEEP_PERIOD = 1.1; // seconds for one full 0->1->0 sweep
-const PRECISION_CLEAN_HALF_WIDTH = 0.1; // the clean zone spans [0.5-this, 0.5+this]
+// Four concentric bands, not a single clean-or-not zone -- direct user
+// feedback that the original binary version felt "a bit too easy" once
+// learned. Green (a tad smaller than the old single clean zone, direct
+// user request), then yellow, then red, then black for the worst misses,
+// symmetric around the bar's own center (0.5) on both sides. Each
+// boundary is a half-width FROM center, same convention the old
+// PRECISION_CLEAN_HALF_WIDTH already used -- hud.ts's showPrecisionMeter
+// renders the matching gradient directly from these three numbers, so
+// there's exactly one place this geometry is defined.
+const PRECISION_GREEN_HALF_WIDTH = 0.08; // was 0.1 -- "a TAD bit smaller"
+const PRECISION_YELLOW_HALF_WIDTH = 0.18;
+const PRECISION_RED_HALF_WIDTH = 0.32; // beyond this, out to the bar's own edge (0.5), is the black band
 // A hard ceiling so a player who never locks at all still eventually
 // putts -- same "don't let this phase stall the game forever" rule
 // SETTLE_TIMEOUT/MAX_STROKES already apply elsewhere in this file.
@@ -528,7 +546,7 @@ export class RoundController {
     this.precisionResolved = false;
     this.hud.clearPrompt();
     this.hud.clearPower();
-    this.hud.showPrecisionMeter(0.5 - PRECISION_CLEAN_HALF_WIDTH, PRECISION_CLEAN_HALF_WIDTH * 2);
+    this.hud.showPrecisionMeter(PRECISION_GREEN_HALF_WIDTH, PRECISION_YELLOW_HALF_WIDTH, PRECISION_RED_HALF_WIDTH);
   }
 
   /** The sweep itself -- a plain triangle wave 0..1..0, not a sine, so the
@@ -574,8 +592,10 @@ export class RoundController {
     this.precisionResultElapsed = 0;
     this.audio.play('uiConfirm');
 
-    const missDistance = Math.max(0, Math.abs(this.precisionLockedNeedle - 0.5) - PRECISION_CLEAN_HALF_WIDTH);
-    const maxMissDistance = 0.5 - PRECISION_CLEAN_HALF_WIDTH;
+    const signedOffset = this.precisionLockedNeedle - 0.5; // negative = locked on the bar's left half, positive = right half
+    const absOffset = Math.abs(signedOffset);
+    const missDistance = Math.max(0, absOffset - PRECISION_GREEN_HALF_WIDTH);
+    const maxMissDistance = 0.5 - PRECISION_GREEN_HALF_WIDTH;
     const missFraction = maxMissDistance > 0 ? Math.min(1, missDistance / maxMissDistance) : 0;
 
     if (missFraction <= 0) {
@@ -583,23 +603,41 @@ export class RoundController {
       return;
     }
 
-    // Random magnitude/sign on top of the deterministic miss-based scale
-    // -- the same miss distance doesn't always cost the same amount, so a
-    // player can't learn "landing here always deviates exactly this much
-    // this way" and quietly compensate for it like a second predictable
-    // aim stick.
+    // Direct user request: which way the shot actually misses is no
+    // longer a coin flip -- it now follows which SIDE of the bar's center
+    // the lock landed on (left half drags the shot one way, right half
+    // the other), a real, learnable relationship instead of "even a
+    // perfectly-read miss distance could still go either direction."
+    // Magnitude keeps its own randomness on top of the deterministic
+    // miss-based scale -- the user only asked for the DIRECTION to stop
+    // being random, not the size of the miss.
+    const sign = Math.sign(signedOffset) || 1;
     const randomScale = 0.7 + Math.random() * 0.6;
-    const sign = Math.random() < 0.5 ? -1 : 1;
     const angleDeviation = missFraction * PRECISION_MAX_DEVIATION_RAD * randomScale * sign;
     const powerLoss = missFraction * PRECISION_MAX_POWER_LOSS * (0.7 + Math.random() * 0.6);
 
     this.confirmedAngle = wrapAngle(this.confirmedAngle + angleDeviation);
     this.confirmedPower = Math.max(0.01, this.confirmedPower * (1 - powerLoss));
 
-    const label = lockedByPlayer
-      ? (missFraction > 0.6 ? 'Way off-center -- the putter tilted!' : 'Off-center -- a little tilt')
-      : 'Too slow -- the putter tilted!';
-    this.hud.showPrecisionResult(label, missFraction > 0.6 ? '#f87171' : '#facc15');
+    // Labeled against the SAME three band boundaries the meter itself
+    // renders (hud.ts's showPrecisionMeter) -- yellow/red/black, not just
+    // a single "off-center" bucket, so the result text always matches
+    // whichever colored band the lock actually landed in.
+    const side = sign > 0 ? 'right' : 'left';
+    let label: string;
+    let color: string;
+    if (absOffset <= PRECISION_YELLOW_HALF_WIDTH) {
+      label = `A little tilt -- drifting ${side}`;
+      color = '#facc15';
+    } else if (absOffset <= PRECISION_RED_HALF_WIDTH) {
+      label = `Off-center -- pulling ${side}`;
+      color = '#f87171';
+    } else {
+      label = `Way off -- hard pull ${side}!`;
+      color = '#991b1b';
+    }
+    if (!lockedByPlayer) label = 'Too slow -- the putter tilted!';
+    this.hud.showPrecisionResult(label, color);
   }
 
   private enterSwinging() {
@@ -663,6 +701,7 @@ export class RoundController {
     const isInSandNow = applySandEffect(this.ball, pos.x, pos.z, this.built.hazardZones, this.wasInSand);
     if (isInSandNow && !this.wasInSand) this.audio.play('sandShuffle');
     this.wasInSand = isInSandNow;
+    applyWindEffect(this.ball, pos.x, pos.z, this.built.windZones, dt);
 
     // Checks the whole segment from last frame's position to this one
     // against the cup (once prevBallXZ is populated), not just this
@@ -732,7 +771,11 @@ export class RoundController {
     if (this.strokes >= MAX_STROKES) {
       this.phase = 'sunk'; // reusing the same "input ignored, waiting on a timed banner" state
       this.audio.play('giveUp');
-      this.hud.showBanner('Gave up', '#f87171');
+      // Black, not a red -- direct user request: hitting the max-stroke
+      // cap is its own distinct outcome, not just "a very bad score," so
+      // it gets its own distinct indicator color rather than reusing
+      // whichever shade of red the scoring scale happens to end on.
+      this.hud.showBanner('Gave up', '#000000');
       setTimeout(() => {
         this.hud.clearBanner();
         this.advanceToNextHole();
@@ -766,7 +809,10 @@ export class RoundController {
     if (this.strokes >= MAX_STROKES) {
       this.phase = 'sunk';
       this.audio.play('giveUp');
-      this.hud.showBanner('Out of bounds -- Gave up', '#f87171');
+      // Black, same reasoning as the ordinary give-up banner above --
+      // the max-stroke cap is its own distinct outcome, not just a worse
+      // shade of red on the normal scoring scale.
+      this.hud.showBanner('Out of bounds -- Gave up', '#000000');
       setTimeout(() => {
         this.hud.clearBanner();
         this.advanceToNextHole();

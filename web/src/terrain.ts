@@ -182,6 +182,17 @@ export function buildHillySegment(
   // a mismatch would either wash the whole hill out to max brightness
   // (peakAmplitude too small) or make it barely tint at all (too big).
   peakAmplitude: number = BUMP_AMPLITUDE,
+  // Direct user request: a water hazard flanking a hills segment (The
+  // Finale's rolling-hills stretch) -- previously impossible, since this
+  // function always built real side walls regardless of the segment's own
+  // `walls` field (course.ts's hasWallsHere check only ever applied to the
+  // SEPARATE flat-segment wall path, skipping this function's call
+  // entirely rather than ever telling it not to build its own here).
+  // Appended as the LAST parameter (not inserted earlier) specifically so
+  // every existing positional call site stays correct unchanged -- both
+  // current callers (Rolling Hills, The Finale's own non-water segments)
+  // simply never pass it and get the default, true.
+  wallsEnabled: boolean = true,
 ): CleanupHandle[] {
   const handles: CleanupHandle[] = [];
   const rotation = yawQuaternion(angleRad);
@@ -400,7 +411,12 @@ export function buildHillySegment(
   const sampleHalfLen = halfLength / WALL_SAMPLES;
   const yawQuat = new THREE.Quaternion(rotation.x, rotation.y, rotation.z, rotation.w);
   const SLOPE_EPS = 0.015;
-  for (const side of [1, -1] as const) {
+  // Skipped entirely when wallsEnabled is false -- see this param's own
+  // comment above. Everything built above this point (the heightfield
+  // collider, the floor mesh) is unconditional: a water-flanked hills
+  // segment still needs real terrain to roll on, it just loses its own
+  // side barriers so a ball can actually leave the lane there.
+  for (const side of wallsEnabled ? ([1, -1] as const) : []) {
     // A real, confirmed bug found from a user screenshot (a visible dark
     // strip of rough ground running the ENTIRE length between the green
     // floor and the wall on a hilly segment, not just at one spot): this

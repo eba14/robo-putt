@@ -25,6 +25,7 @@ import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { trackBody } from './physics';
 import { BALL_RADIUS, BALL_SPAWN_Y } from './coursePath';
+import type { WindZone } from './hazards';
 
 export const BALL_FRICTION = 0.3;
 export const BALL_RESTITUTION = 0.7;
@@ -209,6 +210,29 @@ export function applySandEffect(
     ball.body.setLinearDamping(BALL_LINEAR_DAMPING);
   }
   return isInSand;
+}
+
+/** A real, continuous sideways push while the ball sits inside a wind
+ * zone -- direct user request, "especially for a hole like Balancing
+ * Act." Called every settling frame (input.ts's updateSettling), same
+ * spot/same "live per-step position check against a collider-less zone"
+ * pattern applySandEffect already established -- unlike sand, there's no
+ * entry/exit transition here, just a steady nudge for as long as the
+ * ball is inside. Applied as a velocity increment scaled by `dt`, not an
+ * instant impulse, so it reads as a current of air gradually curving the
+ * shot rather than a single jolt -- confirmed safe against
+ * tests/physics/trajectoryAudit.test.ts's own single-step spike
+ * detector: at TIMESTEP=1/240 even DEFAULT_WIND_STRENGTH's full
+ * magnitude is a few thousandths of a m/s per step, nowhere near that
+ * audit's own sane-change threshold. */
+export function applyWindEffect(ball: Ball, ballX: number, ballZ: number, windZones: WindZone[], dt: number): void {
+  const zone = windZones.find((z) => distanceXY(ballX, ballZ, z.center[0], z.center[1]) < z.radius);
+  if (!zone) return;
+  const v = ball.body.linvel();
+  ball.body.setLinvel(
+    { x: v.x + zone.direction[0] * zone.strength * dt, y: v.y, z: v.z + zone.direction[1] * zone.strength * dt },
+    true,
+  );
 }
 
 // --- power -> launch speed (M4) ----------------------------------------
