@@ -122,6 +122,7 @@ export class HudPanel {
           <div><span class="start-key">&larr; &rarr;</span> Aim</div>
           <div><span class="start-key">&uarr; &darr;</span> Power</div>
           <div><span class="start-key">Enter / Space</span> Confirm</div>
+          <div><span class="start-key">Backspace</span> Go back a step (power -> aim, precision -> power)</div>
           <div><span class="start-key">Drag / Scroll / Right-drag</span> Orbit / zoom / pan camera</div>
           <div><span class="start-key">M</span> Mute / unmute</div>
         </div>
@@ -165,7 +166,7 @@ export class HudPanel {
     const total = strokes.reduce((sum, s) => sum + s, 0);
     const totalPar = holes.reduce((sum, h) => sum + h.par, 0);
     const relativeToPar = total - totalPar;
-    const relativeText = relativeToPar === 0 ? 'Even par' : relativeToPar > 0 ? `+${relativeToPar}` : `${relativeToPar}`;
+    const relativeText = relativeToPar === 0 ? 'Even Par' : relativeToPar > 0 ? `+${relativeToPar}` : `${relativeToPar}`;
 
     const rows = holes
       .map((hole, i) => {

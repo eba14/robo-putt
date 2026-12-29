@@ -22,7 +22,7 @@ const course = await import('../src/course.ts');
 const { HOLES, STAGE_TEE_XY, buildHole, teardownHole } = course;
 
 const WALL_BROWN = 0x806645; // palette.WOOD_RAIL -- perimeter/obstacle/bridge/gate walls
-const BARRIER_BROWN = 0x3d2817; // palette.WATER_BARRIER_BROWN -- water curbs
+const BARRIER_BROWN = 0xc2a878; // palette.WATER_BARRIER_TAN -- water curbs
 
 // Any two DISTINCT wall pieces are expected to touch/weld by a small,
 // known amount (course.ts's bridgeSegment pads each end by WALL_THICKNESS

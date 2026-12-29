@@ -376,9 +376,9 @@ helpPanel.innerHTML = `
   <h3>Aiming</h3>
   <p>Left/Right arrows (or drag the dial) to aim, Enter/Space to confirm.</p>
   <h3>Power</h3>
-  <p>Up/Down arrows to set power, Enter/Space to putt.</p>
+  <p>Up/Down arrows to set power, Enter/Space to putt. Backspace goes back to re-aim if you change your mind.</p>
   <h3>Steady the putter</h3>
-  <p>A needle sweeps a bar right before the shot fires -- lock it (Enter/Space) inside the green zone for a clean hit. Miss the zone and the shot drifts a little; the sweep also times out on its own if you wait too long.</p>
+  <p>A needle sweeps a bar right before the shot fires -- lock it (Enter/Space) inside the green zone for a clean hit. Miss the zone and the shot drifts a little; the sweep also times out on its own if you wait too long. Backspace here goes back to power, as long as the needle hasn't locked in yet.</p>
   <h3>Camera</h3>
   <p>Drag to orbit, scroll to zoom, right-drag to pan -- free to look around any time.</p>
   <h3>Hazards</h3>

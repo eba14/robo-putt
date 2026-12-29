@@ -122,9 +122,20 @@ export interface SandZone {
  * (m/s^2) -- see ball.ts's applyWindEffect for how it's actually applied. */
 export interface WindZone {
   center: [number, number];
-  radius: number;
   direction: [number, number];
   strength: number;
+  // Direct user request: "can the wind not be circular like sand?? it can
+  // be a long rectangle for the narrow beam part." A circle reads fine
+  // for a round patch of open fairway, but it's a poor fit for a long,
+  // narrow beam -- either too small to cover a useful stretch of it, or
+  // (if sized to the beam's own length) wide enough to bulge out past the
+  // beam's own real edges. 'rectangle' is oriented along the lane's own
+  // heading (`angle`) -- `halfLength` runs along it, `halfWidth` across.
+  shape: 'circle' | 'rectangle';
+  radius: number; // 'circle' only
+  halfLength: number; // 'rectangle' only
+  halfWidth: number; // 'rectangle' only
+  angle: number; // 'rectangle' only -- the lane heading this zone is oriented to
 }
 
 export interface ObstacleResult {
@@ -152,7 +163,7 @@ const WALL_OBSTACLE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.B
 // terracotta made a continuously-sweeping hazard read as the same object
 // as one that never moves at all.
 const SLIDER_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.SLIDER_BLUE, roughness: 0.5, metalness: 0.2 });
-const WATER_BARRIER_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WATER_BARRIER_BROWN, roughness: 0.85 });
+const WATER_BARRIER_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.WATER_BARRIER_TAN, roughness: 0.85 });
 
 /**
  * Real animated water, not a flat static plane -- a hand-rolled
@@ -317,16 +328,30 @@ function spawnBumper(
   laneHalfWidth: number,
   lateralOffset: number,
   requestedRadius: number,
+  // A bumper landing on sloped terrain has to sit at that terrain's own
+  // real local height, not float/embed at a fixed flat Y. Unlike
+  // spawnSlider (which needs to re-evaluate this live every frame, since
+  // its own lateral offset keeps changing), a bumper never moves -- its
+  // local height only needs computing ONCE, at spawn time. Same
+  // segmentHeightFn/segmentLocalU course.ts already builds for the
+  // slider case. Every current bumper in the roster sits on flat ground
+  // (heightFn simply unset), but this stays generic rather than assuming
+  // that forever.
+  heightFn?: (u: number, v: number) => number,
+  segmentLocalU = 0,
 ): ObstacleResult {
   const radius = safeBumperRadius(requestedRadius, laneHalfWidth, lateralOffset);
   const position: [number, number] = [obPos[0] + perp[0] * lateralOffset, obPos[1] + perp[1] * lateralOffset];
   const height = 0.09; // a touch under the perimeter wall's own 0.1 -- a stout post, not a wall segment
-  const bodyDesc = RAPIER.RigidBodyDesc.fixed().setTranslation(position[0], height / 2, position[1]);
+  const v = laneHalfWidth > 0 ? Math.max(-1, Math.min(1, lateralOffset / laneHalfWidth)) : 0;
+  const localHeight = heightFn ? heightFn(segmentLocalU, v) : 0;
+  const centerY = height / 2 + localHeight;
+  const bodyDesc = RAPIER.RigidBodyDesc.fixed().setTranslation(position[0], centerY, position[1]);
   const body = world.createRigidBody(bodyDesc);
   world.createCollider(RAPIER.ColliderDesc.cylinder(height / 2, radius).setFriction(0.3).setRestitution(0.5), body);
 
   const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, height, 20), WALL_OBSTACLE_MATERIAL);
-  mesh.position.set(position[0], height / 2, position[1]);
+  mesh.position.set(position[0], centerY, position[1]);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   scene.add(mesh);
@@ -408,14 +433,32 @@ function spawnWind(
   scene: THREE.Scene,
   position: [number, number],
   direction: [number, number],
+  laneAngle: number,
   requestedRadius: number,
+  requestedHalfLength: number,
   laneHalfWidth: number,
   strength: number,
+  shape: 'circle' | 'rectangle',
 ): ObstacleResult {
-  const radius = safeWindRadius(requestedRadius, laneHalfWidth);
   const handles: CleanupHandle[] = [];
+  // Reused for BOTH shapes as the zone's own across-lane half-extent --
+  // safeWindRadius (not safeSandRadius) specifically because a wind zone
+  // has no collider, so it doesn't need to reserve MIN_OBSTACLE_GAP the
+  // way a real obstacle does (see that function's own comment).
+  const halfWidth = safeWindRadius(requestedRadius, laneHalfWidth);
 
-  const discMesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, 0.002, 32), WIND_MATERIAL);
+  let discMesh: THREE.Mesh;
+  let windZone: WindZone;
+  if (shape === 'rectangle') {
+    const halfLength = requestedHalfLength;
+    discMesh = new THREE.Mesh(new THREE.BoxGeometry(halfLength * 2, 0.002, halfWidth * 2), WIND_MATERIAL);
+    const rot = yawQuaternion(laneAngle);
+    discMesh.quaternion.set(rot.x, rot.y, rot.z, rot.w);
+    windZone = { center: position, direction, strength, shape: 'rectangle', radius: 0, halfLength, halfWidth, angle: laneAngle };
+  } else {
+    discMesh = new THREE.Mesh(new THREE.CylinderGeometry(halfWidth, halfWidth, 0.002, 32), WIND_MATERIAL);
+    windZone = { center: position, direction, strength, shape: 'circle', radius: halfWidth, halfLength: 0, halfWidth: 0, angle: 0 };
+  }
   discMesh.position.set(position[0], 0.006, position[1]); // a touch above sand's own 0.005 -- never z-fights a sand patch sharing the same spot
   discMesh.receiveShadow = true;
   scene.add(discMesh);
@@ -423,7 +466,7 @@ function spawnWind(
 
   const yaw = Math.atan2(direction[1], direction[0]);
   const chevronQuat = yawQuaternion(yaw);
-  const chevronLen = Math.min(radius * 0.5, 0.05);
+  const chevronLen = Math.min(halfWidth * 0.5, 0.05);
   const chevronHalfWidth = chevronLen * 0.6;
   const chevronGeometry = new THREE.BufferGeometry();
   chevronGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array([
@@ -435,8 +478,13 @@ function spawnWind(
   chevronGeometry.computeVertexNormals();
 
   const perpToDir: [number, number] = [-direction[1], direction[0]];
+  // Spread the chevron row across the zone's own along-lane extent for a
+  // rectangle (so a long beam zone gets several arrows down its length,
+  // not three crowded into a circle-sized patch) -- halfWidth for a circle,
+  // same as before.
+  const spreadExtent = shape === 'rectangle' ? requestedHalfLength : halfWidth;
   for (let i = 0; i < WIND_CHEVRON_COUNT; i++) {
-    const spread = (i - (WIND_CHEVRON_COUNT - 1) / 2) * (radius * 0.6);
+    const spread = (i - (WIND_CHEVRON_COUNT - 1) / 2) * (spreadExtent * 0.9);
     const mesh = new THREE.Mesh(chevronGeometry, WIND_CHEVRON_MATERIAL);
     mesh.position.set(position[0] + perpToDir[0] * spread, 0.008, position[1] + perpToDir[1] * spread);
     mesh.quaternion.set(chevronQuat.x, chevronQuat.y, chevronQuat.z, chevronQuat.w);
@@ -444,7 +492,7 @@ function spawnWind(
     handles.push({ mesh });
   }
 
-  return { handles, windZone: { center: position, radius, direction, strength } };
+  return { handles, windZone };
 }
 
 /**
@@ -649,70 +697,6 @@ function spawnWindmill(world: RAPIER.World, scene: THREE.Scene, position: [numbe
   trackBody(bladeBody, bladeMesh);
 
   return { handles: [{ body: postBody, mesh: postMesh }, { mesh: hubMesh }, { body: bladeBody, mesh: bladeMesh }] };
-}
-
-const TURNTABLE_WEDGES = 8;
-const TURNTABLE_MATERIAL = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, side: THREE.DoubleSide });
-
-/** A real, flat rotating disc flush with the fairway -- direct user
- * request, "a small rotating turntable section." Unlike `bumper` (a post
- * to carom OFF) the ball rolls ON TOP of this one: a kinematic-velocity
- * body, same spin-forever mechanism spawnWindmill's own blade already
- * uses, with real friction against the ball so it actually picks up some
- * of the disc's own spin, not just a decorative prop underfoot. Alternating
- * vertex-colored pie wedges (the same per-vertex-color technique terrain.ts's
- * height tint already establishes) -- a single flat color spinning in
- * place gives the eye nothing to track, so the wedges are what actually
- * make the rotation legible. DoubleSide, same pragmatic call every other
- * hand-built fan/wedge mesh in this file already makes, rather than
- * hand-verifying this winding too. */
-function spawnTurntable(
-  world: RAPIER.World,
-  scene: THREE.Scene,
-  position: [number, number],
-  laneHalfWidth: number,
-  requestedRadius: number,
-  speed = 1.2,
-): ObstacleResult {
-  const radius = safeIslandRadius(requestedRadius, laneHalfWidth);
-  const height = 0.012; // thin -- flush with the fairway, not a raised dais
-  // The collider's TOP face (centerY + height/2) has to land exactly at
-  // FAIRWAY_TOP_Y, matching the fairway's own real top surface -- a real,
-  // confirmed bug class this codebase already fixed once for the ramp
-  // and the hills heightfield (two nearly-coincident static colliders at
-  // slightly different heights reading as an unexplained bounce/spike at
-  // the boundary where a ball crosses from one onto the other). Centering
-  // at FAIRWAY_TOP_Y + height/2 (this disc's own half-height ABOVE the
-  // surface instead of straddling it) would have left its top face a
-  // full `height` too high -- a real seam, not a flush transition.
-  const centerY = FAIRWAY_TOP_Y - height / 2;
-
-  const body = world.createRigidBody(RAPIER.RigidBodyDesc.kinematicVelocityBased().setTranslation(position[0], centerY, position[1]));
-  world.createCollider(RAPIER.ColliderDesc.cylinder(height / 2, radius).setFriction(0.6), body);
-  body.setAngvel({ x: 0, y: speed, z: 0 }, true);
-
-  const positions: number[] = [];
-  const colors: number[] = [];
-  const colorA = new THREE.Color(palette.TURNTABLE_WEDGE_A);
-  const colorB = new THREE.Color(palette.TURNTABLE_WEDGE_B);
-  for (let i = 0; i < TURNTABLE_WEDGES; i++) {
-    const a0 = (i / TURNTABLE_WEDGES) * Math.PI * 2;
-    const a1 = ((i + 1) / TURNTABLE_WEDGES) * Math.PI * 2;
-    positions.push(0, 0, 0, Math.cos(a0) * radius, 0, Math.sin(a0) * radius, Math.cos(a1) * radius, 0, Math.sin(a1) * radius);
-    const c = i % 2 === 0 ? colorA : colorB;
-    colors.push(c.r, c.g, c.b, c.r, c.g, c.b, c.r, c.g, c.b);
-  }
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
-  geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(colors), 3));
-  geometry.computeVertexNormals();
-  const mesh = new THREE.Mesh(geometry, TURNTABLE_MATERIAL);
-  mesh.position.set(position[0], centerY, position[1]);
-  mesh.receiveShadow = true;
-  scene.add(mesh);
-  trackBody(body, mesh);
-
-  return { handles: [{ body, mesh }] };
 }
 
 const GATE_MATERIAL = new THREE.MeshStandardMaterial({ color: palette.GATE_CAUTION_YELLOW, roughness: 0.55, metalness: 0.15 });
@@ -932,13 +916,14 @@ export function spawnObstacle(
     case 'island':
       return spawnIsland(world, scene, obPos, laneHalfWidth, obstacle.radius ?? 0.15);
     case 'bumper':
-      return spawnBumper(world, scene, obPos, perp, laneHalfWidth, obstacle.lateralOffset ?? 0, obstacle.radius ?? 0.06);
+      return spawnBumper(world, scene, obPos, perp, laneHalfWidth, obstacle.lateralOffset ?? 0, obstacle.radius ?? 0.06, heightFn, segmentLocalU);
     case 'wind': {
       const direction: [number, number] = [perp[0] * (obstacle.windDirSign ?? 1), perp[1] * (obstacle.windDirSign ?? 1)];
-      return spawnWind(scene, obPos, direction, obstacle.radius ?? 0.2, laneHalfWidth, obstacle.windStrength ?? DEFAULT_WIND_STRENGTH);
+      return spawnWind(
+        scene, obPos, direction, laneAngle, obstacle.radius ?? 0.2, obstacle.length ?? 0.6, laneHalfWidth,
+        obstacle.windStrength ?? DEFAULT_WIND_STRENGTH, obstacle.windShape ?? 'circle',
+      );
     }
-    case 'turntable':
-      return spawnTurntable(world, scene, obPos, laneHalfWidth, obstacle.radius ?? 0.15, obstacle.speed ?? 1.2);
     case 'sand':
       return spawnSand(scene, obPos, laneAngle, laneHalfWidth, obstacle.radius ?? 0.2, obstacle.sandShape ?? 'circle');
     case 'ramp':
@@ -1460,6 +1445,30 @@ export function spawnBeamWater(
   // sitting exactly at the waypoint where the two segments meet -- a
   // real, un-bordered floor edge open to the water below/beside it.
   endNeighborHalfWidths: [number | undefined, number | undefined] = [undefined, undefined],
+  // Overrides this water patch's own reach -- default (undefined) keeps
+  // every existing caller's exact current footprint (WATER_HALF_SPAN
+  // 1.1 sideways, +0.6 lengthwise). Direct user request, Balancing Act:
+  // "make sure theres more water surrounding under and over the hole."
+  // Threaded through as plain optional params (not a new mechanism) so
+  // one hole can ask for a bigger surrounding lake without touching the
+  // shared default every other walls:false segment (The Finale's own
+  // hills-over-water stretch) still relies on.
+  waterHalfSpanOverride?: number,
+  endPaddingOverride?: number,
+  // True when `segEnd` is the hole's own true dead end (the last
+  // segment, nothing beyond it) -- direct user follow-up, Balancing Act,
+  // with a screenshot circling a visible strip of plain rough ground
+  // directly behind the cup: "i need to see water behind in blue here as
+  // well." The two side water planes built below only ever cover the
+  // strip BESIDE the lane (offset outward by clearanceHalfWidth) -- even
+  // with their own forward overrun past the segment's true end, neither
+  // one ever reaches the strip directly AHEAD of the lane's own
+  // centerline, which is exactly where an overshot ball rolls. Only ever
+  // built past `segEnd` (never `segStart`) and only when the caller
+  // actually confirms there's nothing further along the hole -- course.ts
+  // only ever passes true for a hole's own LAST segment, never an
+  // interior join (which has more hole beyond it, not open water).
+  capFarEndWater = false,
 ): CleanupHandle[] {
   const handles: CleanupHandle[] = [];
   const dx = segEnd[0] - segStart[0];
@@ -1479,8 +1488,29 @@ export function spawnBeamWater(
   const yaw = yawQuaternion(angle);
   const meshQuat = new THREE.Quaternion(yaw.x, yaw.y, yaw.z, yaw.w).multiply(tiltQuat);
 
-  const WATER_HALF_SPAN = 1.1; // how far the water extends out from the beam on each side
-  const size = segLength + 0.6;
+  const WATER_HALF_SPAN = waterHalfSpanOverride ?? 1.1; // how far the water extends out from the beam on each side
+  const forward: [number, number] = [dx / segLength, dy / segLength];
+  // A real, confirmed bug fixed here, found from a user screenshot
+  // circling a visibly lighter rectangular patch in the water, not a
+  // clean uniform surface: the side planes below always overran BOTH
+  // ends by the same symmetric pad, even on the segment capFarEndWater
+  // is building its own separate far-end water plane for -- the two
+  // pieces' own semi-transparent water stacked double in that whole
+  // overlap region, reading as a visibly different (lighter) rectangle
+  // instead of blending into one surface. nearPad (toward segStart,
+  // where there's still more hole beyond it to meet seamlessly) keeps
+  // the original symmetric overrun; farPad (toward segEnd) shrinks to a
+  // bare hairline once the far-end cap exists, since that cap alone now
+  // owns everything past the true end.
+  const nearPad = endPaddingOverride ?? 0.6;
+  // 0.15 matches the far-end cap's own GREEN_FLOOR_PAD below (course.ts's
+  // real +0.15m floor padding on the hole's last segment) -- the side
+  // plane's own far reach has to meet the cap's own near edge exactly
+  // there, or a real strip of nothing (neither plane) opens up between
+  // the two along the outer edges.
+  const farPad = capFarEndWater ? 0.15 : nearPad;
+  const size = segLength + nearPad + farPad;
+  const alongShift = (farPad - nearPad) / 2; // re-centers the now-asymmetric plane around its own true midpoint
   // A real, confirmed bug fixed here (found from a screenshot: "I see mud
   // instead of water"): pushing this to a dramatically lower Y (-0.08,
   // "meaningfully below the fairway," a direct response to earlier
@@ -1546,7 +1576,8 @@ export function spawnBeamWater(
     const mesh = new THREE.Mesh(geometry, makeWaterMaterial(1));
     mesh.quaternion.copy(meshQuat);
     const centerOffset = clearanceHalfWidth + 0.03 + WATER_HALF_SPAN; // +0.03 margin, not flush against the clearance
-    mesh.position.set(mid[0] + perp[0] * centerOffset * side, WATER_Y, mid[1] + perp[1] * centerOffset * side);
+    const alongCenter: [number, number] = [mid[0] + forward[0] * alongShift, mid[1] + forward[1] * alongShift];
+    mesh.position.set(alongCenter[0] + perp[0] * centerOffset * side, WATER_Y, alongCenter[1] + perp[1] * centerOffset * side);
     scene.add(mesh);
     handles.push({ mesh });
 
@@ -1587,9 +1618,24 @@ export function spawnBeamWater(
       const barrierTop = FAIRWAY_TOP_Y;
       const barrierBottom = BARRIER_BOTTOM_Y;
       const barrierHalfHeight = (barrierTop - barrierBottom) / 2;
-      const barrierMesh = new THREE.Mesh(new THREE.BoxGeometry(segLength, barrierHalfHeight * 2, barrierHalfWidth * 2), WATER_BARRIER_MATERIAL);
+      // Direct user follow-up, a screenshot circling two small dark-green
+      // patches right at the far end: this barrier used to stop at the
+      // segment's own real (unpadded) length, but course.ts's floor pads
+      // the hole's LAST segment another 0.15m past that same point (the
+      // GREEN_FLOOR_PAD this file's own capFarEndWater block already
+      // accounts for) -- that 0.15m strip was real green floor with
+      // neither barrier nor water over it. Extending the barrier the
+      // same 0.15m, only on the far end, only for the hole's true last
+      // segment, covers it with the same brown it already uses
+      // everywhere else along this lane.
+      const barrierFarExt = capFarEndWater ? 0.15 : 0;
+      const barrierLength = segLength + barrierFarExt;
+      const barrierAlongShift = barrierFarExt / 2;
+      const barrierMesh = new THREE.Mesh(new THREE.BoxGeometry(barrierLength, barrierHalfHeight * 2, barrierHalfWidth * 2), WATER_BARRIER_MATERIAL);
       barrierMesh.position.set(
-        mid[0] + perp[0] * barrierOffset * side, (barrierTop + barrierBottom) / 2, mid[1] + perp[1] * barrierOffset * side,
+        mid[0] + forward[0] * barrierAlongShift + perp[0] * barrierOffset * side,
+        (barrierTop + barrierBottom) / 2,
+        mid[1] + forward[1] * barrierAlongShift + perp[1] * barrierOffset * side,
       );
       barrierMesh.quaternion.set(yaw.x, yaw.y, yaw.z, yaw.w);
       barrierMesh.castShadow = true;
@@ -1641,6 +1687,50 @@ export function spawnBeamWater(
       scene.add(rockMesh);
       handles.push({ mesh: rockMesh });
     }
+  }
+
+  // See capFarEndWater's own parameter comment -- the two side planes
+  // above never cover the strip directly ahead of the lane's own
+  // centerline, only beside it. A third plane, centered on the lane
+  // (not offset by `perp` at all) and oriented the same way, closes
+  // exactly that gap: its own "along" extent (first PlaneGeometry
+  // param) reaches outward past the true end, its "across" extent
+  // spans wide enough to meet both side planes' own OUTER edges (not
+  // just their inner ones) with a small guaranteed overlap -- a real,
+  // confirmed bug fixed here, found from a user screenshot circling a
+  // visible narrow "tail" sticking out past the green, not matching the
+  // side water's own much wider reach: this used to size itself off
+  // clearanceHalfWidth+0.08 (close to the side planes' own INNER edge,
+  // clearanceHalfWidth+0.03), completely ignoring how far past that the
+  // side planes themselves actually extend (clearanceHalfWidth+0.03+2x
+  // WATER_HALF_SPAN, their own true outer edge). Reusing that exact
+  // value here is what actually makes this piece as wide as the water
+  // it's supposed to cap, not an arbitrary independent guess.
+  if (capFarEndWater) {
+    // The real fix, found from a user screenshot showing actual green
+    // floor overlapping the water, not just a close visual call: `segEnd`
+    // is the waypoint, but course.ts's own buildHole pads the LAST
+    // segment's floor rectangle another 0.15m past that exact point (the
+    // same "every hole's open tee/cup end gets a +0.15m margin" rule
+    // every hole uses) -- so the real green floor already extends to
+    // segEnd+0.15 regardless of what this function does. Starting the
+    // cap at bare `segEnd` put a full 0.15m of opaque green ON TOP of
+    // this water plane. Starting it at the green's own true far edge
+    // instead removes the overlap entirely while still butting the two
+    // flush (not the earlier, since-reverted separate "gap" idea, which
+    // was a real empty strip, not this).
+    const GREEN_FLOOR_PAD = 0.15; // matches course.ts's own padEnd for the hole's last segment
+    const capDepth = WATER_HALF_SPAN;
+    const sideOuterEdge = clearanceHalfWidth + 0.03 + 2 * WATER_HALF_SPAN;
+    const capWidth = (sideOuterEdge + 0.05) * 2;
+    const capGeometry = new THREE.PlaneGeometry(capDepth, capWidth, 24, 24);
+    const capMesh = new THREE.Mesh(capGeometry, makeWaterMaterial(1));
+    capMesh.quaternion.copy(meshQuat);
+    const capStart = GREEN_FLOOR_PAD + capDepth / 2;
+    const capCenter: [number, number] = [segEnd[0] + forward[0] * capStart, segEnd[1] + forward[1] * capStart];
+    capMesh.position.set(capCenter[0], WATER_Y, capCenter[1]);
+    scene.add(capMesh);
+    handles.push({ mesh: capMesh });
   }
 
   return handles;

@@ -8,9 +8,12 @@ describe('HOLES roster', () => {
   });
 
   // Rebalanced to a realistic 40-par round -- direct user request: no
-  // par-2 holes, exactly 2x par-3 / 6x par-4 / 2x par-5, after inserting
-  // a new 10th hole (Side to Side) directly before The Finale so The Finale
-  // always stays the LAST hole. Round total:
+  // par-2 holes, exactly 2x par-3 / 6x par-4 / 2x par-5. Two holes (a
+  // bumper-field "Plinko Drop" and a step-pyramid "Temple Climb") lived
+  // here briefly at 12 holes/48 par, then were removed entirely on
+  // direct user follow-up ("i made the executive decision to remove
+  // holes plinko and temple climb...those 2 are too hard to describe
+  // now") -- back to this 10-hole/40-par shape. Round total:
   // 3+4+4+4+4+5+4+3+4+5 = 40 strokes.
   it('every hole has a realistic par value (3–5)', () => {
     const EXPECTED_PARS: Record<string, number> = {
@@ -114,13 +117,23 @@ describe('HOLES roster', () => {
     }
   });
 
-  it('hole lengths increase with par tier: par3 < par4 < par5', () => {
+  // Relaxed from a strict "every par3 < every par4 < every par5" ordering
+  // -- direct user request (The Long Green to 5.0m) made that invariant
+  // impossible to satisfy without also forcing unrelated holes to grow
+  // just to preserve it, which nobody asked for. Real par in mini golf
+  // doesn't strictly track physical length anyway (a hazard-light par-3
+  // can legitimately run longer than a hazard-dense par-4) -- comparing
+  // each tier's own AVERAGE length is a more honest invariant: par should
+  // still trend longer on the whole, individual holes just aren't forced
+  // into a strict per-hole ordering.
+  it('hole lengths trend longer with par tier on average: par3 < par4 < par5', () => {
     const totalLength = (h: (typeof HOLES)[number]) => h.segments.reduce((sum, s) => sum + s.length, 0);
-    const byPar = (par: number) => HOLES.filter((h) => h.par === par).map(totalLength);
-    const par3 = byPar(3); const par4 = byPar(4); const par5 = byPar(5);
-    // Each tier's longest hole must be shorter than the next tier's shortest.
-    expect(Math.max(...par3)).toBeLessThan(Math.min(...par4));
-    expect(Math.max(...par4)).toBeLessThan(Math.min(...par5));
+    const avgByPar = (par: number) => {
+      const lengths = HOLES.filter((h) => h.par === par).map(totalLength);
+      return lengths.reduce((sum, l) => sum + l, 0) / lengths.length;
+    };
+    expect(avgByPar(3)).toBeLessThan(avgByPar(4));
+    expect(avgByPar(4)).toBeLessThan(avgByPar(5));
   });
 
   it('holes 1 and 2 are structurally distinct (not the same near-duplicate shape flagged before)', () => {
@@ -157,11 +170,18 @@ describe('HOLES roster', () => {
     // -- direct user feedback that the multi-beam versions tried earlier
     // this session (2 beams at par 4, then 3 at par 5) didn't fit a
     // leaner hole as well as one clean, precise crossing does. Every
-    // beam segment (walls:false) must still share the same heading,
+    // open segment (walls:false) must still share the same heading,
     // that's what makes it a continuous crossing regardless of count.
+    // Grew from 1 open segment to 2 (the beam itself, plus the final
+    // green behind the cup) on a later direct user follow-up ("hole 8 is
+    // way too easy to get a hole in 1 in...remove the back barrier so
+    // that the ball can potentially fall in the water if it gets over
+    // shot") -- real water now flanks the cup's own green too, not just
+    // the beam, so this hole's own two open segments are a deliberate
+    // choice, not a count this test should still pin at exactly 1.
     const hole = HOLES.find((h) => h.name === 'Balancing Act')!;
     const beamSegs = hole.segments.filter((s) => s.walls === false);
-    expect(beamSegs.length).toBe(1);
+    expect(beamSegs.length).toBe(2);
     const distinctBeamAngles = new Set(beamSegs.map((s) => s.angleDeg));
     expect(distinctBeamAngles.size).toBe(1);
   });
@@ -207,11 +227,6 @@ describe('every hole\'s real obstacles survive their safe-size clamp unchanged',
             // for exactly the hole this obstacle was requested for.
             const requested = ob.radius ?? 0.2;
             expect(safeWindRadius(requested, laneHalfWidth), `${hole.name} wind radius`).toBeCloseTo(requested, 9);
-            break;
-          }
-          case 'turntable': {
-            const requested = ob.radius ?? 0.15;
-            expect(safeIslandRadius(requested, laneHalfWidth), `${hole.name} turntable radius`).toBeCloseTo(requested, 9);
             break;
           }
           case 'windmill': {

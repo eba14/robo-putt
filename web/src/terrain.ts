@@ -139,6 +139,38 @@ export function slopeHeight(u: number, _v: number, amplitude: number = BUMP_AMPL
   return s * s * amplitude;
 }
 
+// Relative to the main gradient's own amplitude -- a secondary wave
+// texture layered ON TOP of a smooth trend, not instead of it (see
+// wavyGradientHeight's own comment for why this is its own, third
+// terrain character).
+const GRADIENT_TEXTURE_SCALE = 0.3;
+
+/** A smooth overall gradient (reuses slopeHeight's own proven envelope
+ * exactly, not a re-derived approximation) with a secondary, smaller-
+ * scale multi-term wave texture layered on top -- direct user request:
+ * "wheres the gradient like calc 3 term texture that should be WAVY
+ * bump...not the same as hole 4 and 12." Rolling Hills (hole 4) is
+ * slope->bump->slope (a SEQUENCE of distinct single-character segments);
+ * The Finale (hole 12) is pure bumpHeight (oscillating bumps, no net
+ * trend). This is neither -- ONE segment that's simultaneously a real
+ * gradient (a genuine overall rise/fall trend, same as slopeHeight alone
+ * would give) AND visibly wavy/textured (bumpHeight's own 3-term sine
+ * construction, reused at a smaller amplitude and ALSO tapered to vanish
+ * at the true ends), not a single smooth featureless curve. Clamped to
+ * never go negative (same reasoning as bumpHeight's own "upwardOnly"
+ * fix) since the texture term alone isn't guaranteed non-negative the way
+ * the envelope alone is. */
+export function wavyGradientHeight(u: number, v: number, amplitude: number = BUMP_AMPLITUDE): number {
+  const envelope = slopeHeight(u, v, amplitude);
+  const taper = (1 - u * u) ** 2; // same envelope bumpHeight's own texture already tapers by
+  const rawTexture =
+    Math.sin(u * 5.5 + v * 2.1) * 0.5 +
+    Math.sin(v * 3.7 - u * 1.3) * 0.3 +
+    Math.sin((u + v) * 4.2) * 0.2;
+  const texture = rawTexture * taper * amplitude * GRADIENT_TEXTURE_SCALE;
+  return Math.max(0, envelope + texture);
+}
+
 const LENGTH_SEGS = 28; // subdivisions along the segment's length (local x)
 const WIDTH_SEGS = 14; // subdivisions across its width (local z)
 

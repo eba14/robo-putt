@@ -55,12 +55,12 @@ import * as palette from './palette';
 import { makeFairwayTexture } from './textures';
 import { spawnObstacle, spawnIslandMound, spawnBeamWater, type SandZone, type WindZone } from './hazards';
 import { type CleanupHandle, yawQuaternion, addStaticBox, addStaticBoxColliderOnly, FAIRWAY_TOP_Y } from './geometry';
-import { buildHillySegment, bumpHeight, slopeHeight } from './terrain';
+import { buildHillySegment, bumpHeight, slopeHeight, wavyGradientHeight } from './terrain';
 import { spawnScenery, type LaneRect } from './scenery';
 import { untrackBody, unregisterKinematicUpdater } from './physics';
 import {
   type Hole, type HoleSegment, type Obstacle, HOLES, STAGE_TEE_XY, BALL_RADIUS, BALL_SPAWN_Y,
-  DEFAULT_LANE_HALF_WIDTH, walkSegments, holeWorldPosition, resolvePathFraction, cameraFraming, defaultAimAngle,
+  DEFAULT_LANE_HALF_WIDTH, walkSegments, holeWorldPosition, resolvePathFraction, cameraFraming, defaultAimAngle, hasTerrain,
 } from './coursePath';
 
 export type { Hole, HoleSegment, Obstacle };
@@ -125,13 +125,51 @@ export interface BuiltHole {
  * sync with the real terrain). Returns undefined for a flat segment --
  * callers treat that as "no terrain, use the ordinary flat Y." */
 function segmentHeightFn(seg: HoleSegment): ((u: number, v: number) => number) | undefined {
-  if (seg.terrain !== 'hills' && seg.terrain !== 'slope') return undefined;
-  const baseHeightFn = seg.terrain === 'slope' ? slopeHeight : bumpHeight;
+  if (!hasTerrain(seg)) return undefined;
+  const baseHeightFn = seg.terrain === 'slope' ? slopeHeight
+    : seg.terrain === 'gradient' ? wavyGradientHeight
+    : bumpHeight; // 'hills'
   const amplitude = seg.terrainAmplitude;
   const lean = seg.terrainLean;
   return (amplitude !== undefined || lean !== undefined)
     ? (u: number, v: number) => baseHeightFn(u, v - (lean ?? 0), amplitude)
     : baseHeightFn;
+}
+
+/** The widest laneHalfWidth across segment `i`'s own ENTIRE contiguous
+ * walls:false run, plus whichever walled segment bounds that run on each
+ * side (if any) -- not just segment i's own immediate neighbors. A real,
+ * confirmed bug fixed here, found from a user screenshot circling a
+ * visibly stepped/notched water outline, not a clean rectangle: Balancing
+ * Act's beam and final green are both open and adjacent (this roster's
+ * first hole with two consecutive walls:false segments), but each used to
+ * compute clearanceHalfWidth from only ITS OWN immediate neighbors --
+ * the beam's widest immediate neighbor is the 0.45 start green, the final
+ * green's widest immediate neighbor is the beam itself (0.13), so the two
+ * segments' own water ended up offset to two DIFFERENT lateral distances,
+ * a real step right at their shared internal boundary. Scanning the whole
+ * run (and its true outer bounding neighbors, not just whichever segment
+ * happens to be next to segment i) gives every segment in that run the
+ * exact same clearance, so their independently-built water planes/
+ * barriers now line up into one seamless shape instead of two offset
+ * rectangles. A single-segment "run" (every other open segment in this
+ * roster) resolves to exactly what the old immediate-neighbor check
+ * already gave -- zero behavior change there. */
+function openRunClearanceHalfWidth(segments: HoleSegment[], i: number): number {
+  let maxHalf = segments[i].laneHalfWidth;
+  let lo = i;
+  while (lo > 0 && segments[lo - 1].walls === false) {
+    lo--;
+    maxHalf = Math.max(maxHalf, segments[lo].laneHalfWidth);
+  }
+  if (lo > 0) maxHalf = Math.max(maxHalf, segments[lo - 1].laneHalfWidth);
+  let hi = i;
+  while (hi < segments.length - 1 && segments[hi + 1].walls === false) {
+    hi++;
+    maxHalf = Math.max(maxHalf, segments[hi].laneHalfWidth);
+  }
+  if (hi < segments.length - 1) maxHalf = Math.max(maxHalf, segments[hi + 1].laneHalfWidth);
+  return maxHalf;
 }
 
 export function buildHole(
@@ -150,9 +188,9 @@ export function buildHole(
   // (the last segment's end) always sit on a flat segment, so
   // BALL_SPAWN_Y/sink detection/every other "the fairway top is flat"
   // assumption elsewhere stays correct without special-casing them.
-  const firstTerrain = hole.segments[0]?.terrain;
-  const lastTerrain = hole.segments[hole.segments.length - 1]?.terrain;
-  if (firstTerrain === 'hills' || firstTerrain === 'slope' || lastTerrain === 'hills' || lastTerrain === 'slope') {
+  const firstSeg = hole.segments[0];
+  const lastSeg = hole.segments[hole.segments.length - 1];
+  if ((firstSeg && hasTerrain(firstSeg)) || (lastSeg && hasTerrain(lastSeg))) {
     throw new Error(`${hole.name}: hills/slope terrain is only valid on an interior segment, not the tee or cup segment`);
   }
 
@@ -434,7 +472,7 @@ export function buildHole(
     // Untouched -- the existing hills/slope ribbon-bridge path (further
     // down) owns this corner instead; it already builds its own correct
     // terrain-following walls, not the straight rails this trims.
-    if (prevSeg.terrain === 'hills' || prevSeg.terrain === 'slope' || nextSeg.terrain === 'hills' || nextSeg.terrain === 'slope') continue;
+    if (hasTerrain(prevSeg) || hasTerrain(nextSeg)) continue;
     const prevRad = THREE.MathUtils.degToRad(prevSeg.angleDeg);
     const nextRad = THREE.MathUtils.degToRad(nextSeg.angleDeg);
     const prevForward: [number, number] = [Math.cos(prevRad), Math.sin(prevRad)];
@@ -492,7 +530,7 @@ export function buildHole(
     const centerAdjust = (padEnd - padStart) / 2;
     const fairwayCenter: [number, number] = [segMid[0] + forward[0] * centerAdjust, segMid[1] + forward[1] * centerAdjust];
 
-    const isHillySegment = seg.terrain === 'hills' || seg.terrain === 'slope';
+    const isHillySegment = hasTerrain(seg);
     if (isHillySegment) {
       // `seg.terrainAmplitude` lets one hole's terrain crest higher than
       // the shared default (direct user request: "hole 4 should have
@@ -595,7 +633,28 @@ export function buildHole(
     // bounds, see input.ts's OOB_Y handling).
     if (i === hole.segments.length - 1 && hasWallsHere) {
       const farEnd: [number, number] = [b[0] + forward[0] * 0.15, b[1] + forward[1] * 0.15];
-      flatWallPaths.push(rectPath(farEnd, rad + Math.PI / 2, seg.laneHalfWidth, 0, WALL_THICKNESS));
+      // See Hole's own farEndWallHeight comment (coursePath.ts). Default
+      // (undefined) keeps this piece in the main flatWallPaths union same
+      // as always -- every other hole's own cap is completely unchanged.
+      // Only when a hole opts in does this piece get pulled OUT of that
+      // shared union (which only ever extrudes at one single WALL_HEIGHT
+      // for the whole hole) and built as its own separate, shorter static
+      // box instead -- Island Cove's own direct request, "decrease the
+      // height of the barrier...so that a water hazard can open if the
+      // ball overshoots."
+      if (hole.farEndWallHeight === undefined) {
+        flatWallPaths.push(rectPath(farEnd, rad + Math.PI / 2, seg.laneHalfWidth, 0, WALL_THICKNESS));
+      } else {
+        handles.push(
+          addStaticBox(
+            world, scene, WALL_MATERIAL,
+            [seg.laneHalfWidth, hole.farEndWallHeight / 2, WALL_THICKNESS],
+            [farEnd[0], hole.farEndWallHeight / 2, farEnd[1]],
+            yawQuaternion(rad + Math.PI / 2),
+            wallOpts,
+          ),
+        );
+      }
     }
   }
 
@@ -616,8 +675,7 @@ export function buildHole(
     const wp = waypoints[i];
     const prevSeg = hole.segments[i - 1];
     const nextSeg = hole.segments[i];
-    const neighborIsSloped = prevSeg.terrain === 'hills' || prevSeg.terrain === 'slope' ||
-      nextSeg.terrain === 'hills' || nextSeg.terrain === 'slope';
+    const neighborIsSloped = hasTerrain(prevSeg) || hasTerrain(nextSeg);
     if (neighborIsSloped || prevSeg.angleDeg === nextSeg.angleDeg) continue;
     const prevRad = THREE.MathUtils.degToRad(prevSeg.angleDeg);
     const nextRad = THREE.MathUtils.degToRad(nextSeg.angleDeg);
@@ -864,8 +922,94 @@ export function buildHole(
     // real collider is a rotated heightfield already flush to this exact
     // boundary, so this join's own bounding-box collider isn't just
     // unneeded there, it's a real conflict risk.
-    const neighborIsSloped = prevSeg.terrain === 'hills' || prevSeg.terrain === 'slope' ||
-      nextSeg.terrain === 'hills' || nextSeg.terrain === 'slope';
+    const neighborIsSloped = hasTerrain(prevSeg) || hasTerrain(nextSeg);
+
+    // Decorative framing posts at THIS segment's own end boundary -- see
+    // framePostsAtEnd's own comment (coursePath.ts). Deliberately its own
+    // fully separate, additive block (same philosophy as roundOuterCorner
+    // just below -- never touching the existing collinear-cap/miter-
+    // bridge logic), so it fires identically whether the far side of this
+    // join happens to be a plain collinear continuation OR a real bend
+    // (Side to Side's own case: its last gradient segment feeds directly
+    // into a -10deg turn). Built from prevSeg's OWN end heading/half-
+    // width -- the sloped segment's own ribbon wall is what's actually
+    // ending here, so framing it with that segment's own orientation is
+    // what makes this match the OTHER end's posts (built the same way,
+    // just via the collinear branch further down, where prevSeg and
+    // nextSeg happen to share the same heading/width already).
+    if (prevSeg.framePostsAtEnd && prevSeg.walls !== false && nextSeg.walls !== false) {
+      const radEnd = THREE.MathUtils.degToRad(prevSeg.angleDeg);
+      const perpEnd: [number, number] = [-Math.sin(radEnd), Math.cos(radEnd)];
+      const postHeight = WALL_HEIGHT * 2.2; // taller than framePostsAtStart's old 1.4x -- direct user request, "HIGHER IN HEIGHT"
+      const postRadius = 0.028;
+      for (const side of [1, -1] as const) {
+        const px = wp[0] + perpEnd[0] * prevSeg.laneHalfWidth * side;
+        const pz = wp[1] + perpEnd[1] * prevSeg.laneHalfWidth * side;
+        const postBody = world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(px, postHeight / 2, pz));
+        world.createCollider(
+          RAPIER.ColliderDesc.cylinder(postHeight / 2, postRadius).setFriction(WALL_FRICTION).setRestitution(WALL_RESTITUTION),
+          postBody,
+        );
+        const postMesh = new THREE.Mesh(new THREE.CylinderGeometry(postRadius, postRadius, postHeight, 12), WALL_MATERIAL);
+        postMesh.position.set(px, postHeight / 2, pz);
+        postMesh.castShadow = true;
+        postMesh.receiveShadow = true;
+        scene.add(postMesh);
+        handles.push({ body: postBody, mesh: postMesh });
+      }
+    }
+
+    // A genuinely ROUND outer wall corner -- direct user request, Dogleg
+    // Boomerang, said three times with increasing frustration: "round
+    // corners...like a boomerang," then specifically "I MEAN THE ONE I
+    // CIRCLED IN THE CORNER BE ROUND NOT HARD" (circling the actual
+    // sharp perimeter wall corner itself, not the separate bumper post
+    // already sitting nearby -- those are two different things; the
+    // bumper is a gameplay object to carom off, this is the wall's own
+    // silhouette). Deliberately NOT built by touching the existing
+    // miter/bridge system below (that system is this project's single
+    // most-patched, most fragile piece of geometry -- every other hole's
+    // corner already depends on its exact current behavior). Instead: a
+    // plain static cylinder dropped exactly on top of the sharp miter
+    // point, using the SAME line-line intersection math the real bridge
+    // system already trusts (re-derived locally here, not shared code,
+    // specifically so this can never accidentally change what that other
+    // system does for every other hole). Purely additive -- the correct
+    // wall underneath is completely untouched, so there is zero risk of
+    // opening a new gap; a real collider too (same WALL_FRICTION/
+    // WALL_RESTITUTION as the wall it's rounding), not just a visual
+    // overlay, so a ball that clips it bounces off a genuinely round
+    // surface instead of the hard point still sitting underneath.
+    if (nextSeg.roundOuterCorner && prevSeg.angleDeg !== nextSeg.angleDeg) {
+      const prevRadR = THREE.MathUtils.degToRad(prevSeg.angleDeg);
+      const nextRadR = THREE.MathUtils.degToRad(nextSeg.angleDeg);
+      const prevForwardR: [number, number] = [Math.cos(prevRadR), Math.sin(prevRadR)];
+      const nextForwardR: [number, number] = [Math.cos(nextRadR), Math.sin(nextRadR)];
+      const prevPerpR: [number, number] = [-Math.sin(prevRadR), Math.cos(prevRadR)];
+      const nextPerpR: [number, number] = [-Math.sin(nextRadR), Math.cos(nextRadR)];
+      const dR = prevForwardR[0] * nextForwardR[1] - prevForwardR[1] * nextForwardR[0];
+      if (Math.abs(dR) > 1e-4) {
+        for (const side of [1, -1] as const) {
+          const p1: [number, number] = [wp[0] + prevPerpR[0] * prevSeg.laneHalfWidth * side, wp[1] + prevPerpR[1] * prevSeg.laneHalfWidth * side];
+          const p2: [number, number] = [wp[0] + nextPerpR[0] * nextSeg.laneHalfWidth * side, wp[1] + nextPerpR[1] * nextSeg.laneHalfWidth * side];
+          const t1 = ((p2[0] - p1[0]) * nextForwardR[1] - (p2[1] - p1[1]) * nextForwardR[0]) / dR;
+          if (t1 <= 1e-4) continue; // inner/pinching side -- no real miter point, nothing to round
+          const miter: [number, number] = [p1[0] + prevForwardR[0] * t1, p1[1] + prevForwardR[1] * t1];
+          const roundRadius = 0.15;
+          const roundBody = world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(miter[0], WALL_HEIGHT / 2, miter[1]));
+          world.createCollider(
+            RAPIER.ColliderDesc.cylinder(WALL_HEIGHT / 2, roundRadius).setFriction(WALL_FRICTION).setRestitution(WALL_RESTITUTION),
+            roundBody,
+          );
+          const roundMesh = new THREE.Mesh(new THREE.CylinderGeometry(roundRadius, roundRadius, WALL_HEIGHT, 24), WALL_MATERIAL);
+          roundMesh.position.set(miter[0], WALL_HEIGHT / 2, miter[1]);
+          roundMesh.castShadow = true;
+          roundMesh.receiveShadow = true;
+          scene.add(roundMesh);
+          handles.push({ body: roundBody, mesh: roundMesh });
+        }
+      }
+    }
 
     // A collinear join (Rolling Hills' and The Finale's flat-to-hills
     // transitions, both segments at the exact same angleDeg) needs no
@@ -892,7 +1036,27 @@ export function buildHole(
     // generically here instead of only for beams.
     if (prevSeg.angleDeg === nextSeg.angleDeg) {
       const hasWallsBothSidesHere = prevSeg.walls !== false && nextSeg.walls !== false;
-      if (neighborIsSloped && hasWallsBothSidesHere && prevSeg.laneHalfWidth !== nextSeg.laneHalfWidth) {
+      // A real, confirmed bug (direct user screenshots circling actual
+      // openings in the wall at Bank Shot's and Gauntlet Run's own
+      // V-taper width-steps -- both PURE FLAT, no hills/slope involved on
+      // either side): this cap used to only ever build when
+      // `neighborIsSloped`, on the theory that two ordinary flat
+      // segments' own rectangles "already meet flush" at a shared width
+      // change. That's wrong -- the whole-hole Clipper union above only
+      // ever unions each segment's own side RAIL (a thin strip offset at
+      // that segment's own half-width), and two rails at two DIFFERENT
+      // lateral offsets don't touch or overlap at all at the cross-
+      // section where the width actually steps, union or not. That gap
+      // was always real for a flat-flat width change too -- it just never
+      // showed up before this session's new V-tapers (Bank Shot, Gauntlet
+      // Run) because every earlier flat-flat width change in this roster
+      // happened to be small enough, or the hole hadn't been screenshotted
+      // at exactly that spot. Dropping the `neighborIsSloped` requirement
+      // means this same already-correct cap (same capHalfWidth/capOffset
+      // math either way) now also closes the pure-flat case -- Finale's
+      // and Rolling Hills' own hills-involved steps are completely
+      // unaffected (they already satisfied this condition before).
+      if (hasWallsBothSidesHere && prevSeg.laneHalfWidth !== nextSeg.laneHalfWidth) {
         const outerHalf = Math.max(prevSeg.laneHalfWidth, nextSeg.laneHalfWidth);
         const innerHalf = Math.min(prevSeg.laneHalfWidth, nextSeg.laneHalfWidth);
         const capHalfWidth = (outerHalf - innerHalf) / 2;
@@ -910,6 +1074,35 @@ export function buildHole(
               wallOpts,
             ),
           );
+        }
+      } else if (nextSeg.framePostsAtStart && hasWallsBothSidesHere && neighborIsSloped && prevSeg.laneHalfWidth === nextSeg.laneHalfWidth) {
+        // Decorative framing posts -- direct user request, see
+        // framePostsAtStart's own comment. Equal-width collinear
+        // transitions normally need no patch at all (the two rails
+        // already meet flush); this is purely an opt-in visual addition
+        // on top of that, not a fix for any gap.
+        const rad = THREE.MathUtils.degToRad(prevSeg.angleDeg);
+        const perp: [number, number] = [-Math.sin(rad), Math.cos(rad)];
+        // 1.4x -> 2.2x -- direct user follow-up, Side to Side: "ensure
+        // theyre...HIGHER IN HEIGHT." Matches framePostsAtEnd's own post
+        // height above exactly, so both ends of this hole's bridge read
+        // as the same consistent pillar style, just taller than before.
+        const postHeight = WALL_HEIGHT * 2.2;
+        const postRadius = 0.028;
+        for (const side of [1, -1] as const) {
+          const px = wp[0] + perp[0] * prevSeg.laneHalfWidth * side;
+          const pz = wp[1] + perp[1] * prevSeg.laneHalfWidth * side;
+          const postBody = world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(px, postHeight / 2, pz));
+          world.createCollider(
+            RAPIER.ColliderDesc.cylinder(postHeight / 2, postRadius).setFriction(WALL_FRICTION).setRestitution(WALL_RESTITUTION),
+            postBody,
+          );
+          const postMesh = new THREE.Mesh(new THREE.CylinderGeometry(postRadius, postRadius, postHeight, 12), WALL_MATERIAL);
+          postMesh.position.set(px, postHeight / 2, pz);
+          postMesh.castShadow = true;
+          postMesh.receiveShadow = true;
+          scene.add(postMesh);
+          handles.push({ body: postBody, mesh: postMesh });
         }
       }
       continue;
@@ -1013,20 +1206,31 @@ export function buildHole(
 
         if (!hasWallsBothSides) continue; // no walls on this hole's join -- floor fan above still built, nothing more to do
 
-        // A real, confirmed bug fixed here (found from a screenshot): this
-        // always built at the flat WALL_HEIGHT (0.1), even when bridging
-        // a corner next to a hills/slope segment, whose OWN walls are
-        // built at the much taller HILLY_WALL_HEIGHT (0.3, see terrain.ts's
-        // buildHillySegment) -- a short, stubby, flat-topped box sitting
-        // right where a tall terrain-following wall curves down to meet
-        // it, reading as a stray extra block rather than a continuous
-        // wall (confirmed directly: a collider dump at the exact corner
-        // showed the bridge piece's own half-height at 0.05, y-centered
-        // at 0.05, right next to slope wall pieces half-height 0.15,
-        // y-centered up to 0.214 -- a real, not imagined, height
-        // mismatch). Matching neighborIsSloped's own height here is what
-        // the corner actually needs to read as one continuous barrier.
-        const bridgeHeight = neighborIsSloped ? HILLY_WALL_HEIGHT : WALL_HEIGHT;
+        // A real, confirmed bug fixed here (found from a user screenshot
+        // circling it at Side to Side's own final bend, "weird extra
+        // stuff"): this used to build at HILLY_WALL_HEIGHT (0.3) whenever
+        // neighborIsSloped, on the theory that a sloped neighbor's own
+        // wall is tall right up to the corner and the bridge needs to
+        // match it (true for whatever hole originally motivated that --
+        // an earlier, since-changed version of The Finale, per this
+        // comment's own prior wording, not anything in the CURRENT
+        // roster). But a bend's own waypoint sits EXACTLY at the sloped
+        // segment's true end (u=+1/-1) -- and by this codebase's own
+        // hard "every terrain height function is flush with 0 at both
+        // true ends" guarantee (terrain.ts, enforced everywhere else:
+        // BALL_SPAWN_Y, tee/cup placement), the real wall height AT that
+        // exact point is always WALL_HEIGHT already tapered flat, never
+        // the full peak. Forcing the bridge ribbon to the full peak
+        // height right where the terrain's own wall has already tapered
+        // back down produced a real, visible mismatched flap sticking up
+        // past the terrain wall's own much shorter true height there.
+        // Confirmed this was never actually exercised by any other hole
+        // before Side to Side (every other neighborIsSloped bend in this
+        // roster sits behind a flat buffer segment, not immediately next
+        // to the sloped one) -- walked every hole's own segment list
+        // directly rather than assuming, so this is zero regression risk
+        // to anything else in the roster.
+        const bridgeHeight = WALL_HEIGHT;
         // A real, confirmed bug fixed here (found from a screenshot, after
         // the height-mismatch fix above already landed): even with the
         // right height, this was still a full THREE.BoxGeometry -- a real
@@ -1279,28 +1483,36 @@ export function buildHole(
     if (seg.walls === false) {
       const a = waypoints[i];
       const b = waypoints[i + 1];
-      // The water's real clearance has to account for the WIDEST of the
-      // beam and its immediate neighbors, not just the beam's own
-      // (narrower) half-width -- see spawnBeamWater's own comment for
-      // the real z-fighting bug this fixes (a wider neighboring pad's
+      // The water's real clearance has to account for the WIDEST segment
+      // across this segment's own entire open run (not just its
+      // immediate neighbors) -- see openRunClearanceHalfWidth's own
+      // comment for the real "stepped, not rectangular" bug this fixes,
+      // and spawnBeamWater's own comment for the original z-fighting bug
+      // this whole mechanism exists for (a wider neighboring pad's
       // fairway extending past where the beam-width-only water started).
       const prevNeighbor = hole.segments[i - 1];
       const nextNeighbor = hole.segments[i + 1];
-      const clearanceHalfWidth = Math.max(
-        seg.laneHalfWidth,
-        prevNeighbor?.laneHalfWidth ?? 0,
-        nextNeighbor?.laneHalfWidth ?? 0,
-      );
+      const clearanceHalfWidth = openRunClearanceHalfWidth(hole.segments, i);
       // Only a WALLED neighbor's own edge is a real, un-bridged fairway
       // boundary needing an end cap (see spawnBeamWater's own comment) --
-      // another walls:false segment (this roster never actually chains
-      // two, but a future hole might) has no fairway edge there at all,
-      // same open boundary as this beam's own side.
+      // another walls:false segment (Balancing Act now chains two, beam
+      // + final green) has no fairway edge there at all, same open
+      // boundary as this beam's own side.
       const endNeighborHalfWidths: [number | undefined, number | undefined] = [
         prevNeighbor && prevNeighbor.walls !== false ? prevNeighbor.laneHalfWidth : undefined,
         nextNeighbor && nextNeighbor.walls !== false ? nextNeighbor.laneHalfWidth : undefined,
       ];
-      handles.push(...spawnBeamWater(scene, a, b, seg.laneHalfWidth, clearanceHalfWidth, endNeighborHalfWidths));
+      // True only for the hole's own LAST segment -- see spawnBeamWater's
+      // own capFarEndWater comment. Direct user follow-up, a screenshot
+      // circling plain rough ground directly behind Balancing Act's cup:
+      // "i need to see water behind in blue here as well."
+      const isHolesTrueFarEnd = i === hole.segments.length - 1;
+      handles.push(
+        ...spawnBeamWater(
+          scene, a, b, seg.laneHalfWidth, clearanceHalfWidth, endNeighborHalfWidths,
+          seg.waterHalfSpan, seg.waterEndPadding, isHolesTrueFarEnd,
+        ),
+      );
     }
   }
   // `&& !hole.elevated` -- an elevated hole (Island Green) already builds

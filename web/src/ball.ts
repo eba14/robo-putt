@@ -225,8 +225,28 @@ export function applySandEffect(
  * detector: at TIMESTEP=1/240 even DEFAULT_WIND_STRENGTH's full
  * magnitude is a few thousandths of a m/s per step, nowhere near that
  * audit's own sane-change threshold. */
+/** 'rectangle' only -- a real rotated-rectangle containment check,
+ * projecting the ball's offset from center onto the zone's own forward/
+ * perp axes (same `angle` convention every other oriented piece in this
+ * codebase already uses) rather than a generic rotation-matrix transform,
+ * so this stays obviously consistent with how course.ts/hazards.ts
+ * already orient everything else. */
+function isInsideRectWindZone(ballX: number, ballZ: number, zone: WindZone): boolean {
+  const dx = ballX - zone.center[0];
+  const dz = ballZ - zone.center[1];
+  const forward: [number, number] = [Math.cos(zone.angle), Math.sin(zone.angle)];
+  const perp: [number, number] = [-Math.sin(zone.angle), Math.cos(zone.angle)];
+  const along = dx * forward[0] + dz * forward[1];
+  const across = dx * perp[0] + dz * perp[1];
+  return Math.abs(along) <= zone.halfLength && Math.abs(across) <= zone.halfWidth;
+}
+
 export function applyWindEffect(ball: Ball, ballX: number, ballZ: number, windZones: WindZone[], dt: number): void {
-  const zone = windZones.find((z) => distanceXY(ballX, ballZ, z.center[0], z.center[1]) < z.radius);
+  const zone = windZones.find((z) => (
+    z.shape === 'rectangle'
+      ? isInsideRectWindZone(ballX, ballZ, z)
+      : distanceXY(ballX, ballZ, z.center[0], z.center[1]) < z.radius
+  ));
   if (!zone) return;
   const v = ball.body.linvel();
   ball.body.setLinvel(

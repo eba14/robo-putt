@@ -16,7 +16,7 @@ import * as THREE from 'three';
 import { FAIRWAY_TOP_Y } from './geometry';
 
 export interface Obstacle {
-  shape?: 'island' | 'sand' | 'ramp' | 'windmill' | 'gate' | 'slider' | 'bumper' | 'wind' | 'turntable';
+  shape?: 'island' | 'sand' | 'ramp' | 'windmill' | 'gate' | 'slider' | 'bumper' | 'wind';
   at: number; // 0..1 fraction of the WHOLE path's length
   lateralOffset?: number;
   length?: number;
@@ -79,20 +79,22 @@ export interface Obstacle {
   // A real, continuous sideways push while the ball sits inside a zone
   // (no collider -- same "live per-step position check" shape sand's own
   // hazardZone already uses), direct user request "especially for a hole
-  // like Balancing Act." `radius` sizes the zone (reusing the same field
-  // 'sand'/'island' already use); `windDirSign` (1 or -1, default 1)
-  // picks which way across the lane it blows (along the local perp axis
-  // -- the same direction a lateral wall/gate/slider offset is measured
-  // in); `windStrength` (m/s^2, default hazards.ts's own tuned value)
-  // scales how hard.
+  // like Balancing Act." `radius` sizes the zone's across-lane half-width
+  // (reusing the same field 'sand'/'island' already use); `windDirSign`
+  // (1 or -1, default 1) picks which way across the lane it blows (along
+  // the local perp axis -- the same direction a lateral wall/gate/slider
+  // offset is measured in); `windStrength` (m/s^2, default hazards.ts's
+  // own tuned value) scales how hard.
   windDirSign?: 1 | -1;
   windStrength?: number;
-  // 'turntable' only -- see hazards.ts's spawnTurntable. A real, flat
-  // rotating disc flush with the fairway (not a post to bounce off, like
-  // 'bumper' -- the ball rolls ON TOP of this one and friction drags it
-  // into a spin), direct user request for "a small rotating turntable
-  // section." Reuses `radius` (disc size) and `speed` (angular speed in
-  // rad/s, same field/default 'windmill' already uses).
+  // 'wind' only -- direct user request: "can the wind not be circular
+  // like sand?? it can be a long rectangle for the narrow beam part."
+  // Defaults to 'circle' (every existing wind zone keeps its current
+  // shape). 'rectangle' is oriented along the lane's own heading --
+  // `length` (reusing the same field the plain wall/gate/slider already
+  // use) is the zone's own along-lane half-extent, `radius` is still its
+  // across-lane half-width either way.
+  windShape?: 'circle' | 'rectangle';
 }
 
 export interface HoleSegment {
@@ -100,13 +102,18 @@ export interface HoleSegment {
   angleDeg: number; // absolute heading (not relative to the previous segment)
   laneHalfWidth: number;
   walls?: boolean; // default true; false = open sides (hole 8's beam, flanked by water instead)
-  terrain?: 'flat' | 'hills' | 'slope'; // default 'flat' -- see terrain.ts; only valid on an interior segment.
+  terrain?: 'flat' | 'hills' | 'slope' | 'gradient'; // default 'flat' -- see terrain.ts; only valid on an interior segment.
   // 'hills' = several small oscillating bumps (terrain.ts's bumpHeight).
   // 'slope' = one real uphill-then-downhill rise and fall (terrain.ts's
   // slopeHeight) -- both taper flush with a flat neighbor at either end,
   // so neither needs a permanent elevation change anywhere else in the
   // codebase (BALL_SPAWN_Y, sink detection, tee/cup placement all stay
   // "the fairway top is flat" as before).
+  // 'gradient' = a smooth overall rise/fall trend with a smaller-scale
+  // wavy texture layered on top (terrain.ts's wavyGradientHeight) -- Side
+  // to Side's own "a real gradient, but still visibly textured" identity,
+  // deliberately distinct from Rolling Hills' slope->bump->slope sequence
+  // and The Finale's pure bump weave.
   terrainAmplitude?: number; // meters -- overrides terrain.ts's shared default peak height for THIS segment only
   // 'hills'/'slope' only -- shifts which side of the lane the crest
   // actually favors (terrain.ts's height functions sample a `v` across-
@@ -117,6 +124,52 @@ export interface HoleSegment {
   // terrain-height/shape change: never touches angleDeg, so it carries
   // zero bend/corner-trim risk regardless of value.
   terrainLean?: number;
+  // Decorative short posts framing THIS segment's own start boundary --
+  // direct user request ("fix the pillars to look better, also add those
+  // same pillars to the beginning of the bridge too"): opt-in (not
+  // automatic for every flat<->terrain transition in the roster) so
+  // adding this to one hole's own hills/slope entrance never silently
+  // changes the look of Rolling Hills or The Finale, which never asked
+  // for it. Only meaningful on a segment whose own start is a collinear
+  // join against a differently-terrained neighbor (course.ts's buildHole
+  // is a no-op otherwise); purely cosmetic, though it does get a real
+  // collider too (same WALL_FRICTION/WALL_RESTITUTION as the ordinary
+  // wall it frames) so a ball that clips one isn't a mismatched visual-
+  // vs-physics surprise.
+  framePostsAtStart?: boolean;
+  // Same decorative posts as framePostsAtStart, but framing THIS
+  // segment's own END boundary instead of its start -- direct user
+  // request, Side to Side: "hole 11 (side to side) has uneven pillars on
+  // both ends of the bridge...ensure theyre both the same type of
+  // pillars." framePostsAtStart only ever fires inside the COLLINEAR
+  // join branch (course.ts's per-waypoint loop) -- Side to Side's far end
+  // is a real BEND (its last gradient segment feeds into a -10deg turn,
+  // not a straight continuation), which takes a completely different
+  // code path (the miter/bridge/ribbon system) that never built any
+  // posts at all, hence the visibly inconsistent look. Built as its own
+  // fully separate, additive block (course.ts, same philosophy as
+  // roundOuterCorner below -- a plain extra object dropped at the
+  // boundary point, never touching the fragile existing bend-bridge
+  // code), using THIS segment's own end heading/half-width, so it reads
+  // as the same post style regardless of whether the far side happens to
+  // be a collinear join or a real bend.
+  framePostsAtEnd?: boolean;
+  // Rounds the OUTER corner of the real bend between this segment and
+  // the one before it -- direct user request, Dogleg Boomerang's own
+  // sharp wall corner specifically ("I MEAN THE ONE I CIRCLED IN THE
+  // CORNER BE ROUND NOT HARD"). See course.ts's own handling for exactly
+  // what this builds and why it's kept completely separate from the
+  // existing corner-bridge system. Meaningless unless this segment's own
+  // angleDeg actually differs from the previous one (a real bend).
+  roundOuterCorner?: boolean;
+  // 'walls: false' only -- see hazards.ts's spawnBeamWater, whose own
+  // waterHalfSpanOverride/endPaddingOverride params these pass through.
+  // Default (undefined) keeps this segment's own water at the shared
+  // 1.1m sideways / +0.6m lengthwise footprint every other open segment
+  // already uses. Direct user request, Balancing Act: "make sure theres
+  // more water surrounding under and over the hole."
+  waterHalfSpan?: number;
+  waterEndPadding?: number;
 }
 
 export interface Hole {
@@ -127,6 +180,23 @@ export interface Hole {
   obstacles?: Obstacle[];
   elevated?: boolean; // real-elevation island green -- see hazards.ts's spawnIslandMound
   hasWaterHazard?: boolean; // a segment with walls:false flanked by real water -- see input.ts's OOB handling
+  // Overrides the far-end cap wall's own height (course.ts, the piece
+  // that normally stops the ball dead behind the cup) for JUST this
+  // hole -- default (undefined) keeps every other hole's own full
+  // WALL_HEIGHT cap completely unchanged. Direct user request, Island
+  // Cove: "can u decrease the height of the barrier i circled in red so
+  // that its possible for a water hazard to open if the ball
+  // overshoots." Island Cove is `elevated: true` -- its whole green
+  // platform already sits above a real surrounding body of water
+  // (hazards.ts's spawnIslandMound, withSurroundingWater), so a
+  // shortened cap here means a hard-hit overshoot has a real, physically
+  // plausible chance to clear it and find that already-existing water,
+  // not just an arbitrary gap. A gentle putt still gets stopped by SOME
+  // barrier (this isn't a full removal) -- see course.ts's own build
+  // site for exactly how this is kept as a separate, shorter static box
+  // instead of folding into the main wall union at the single shared
+  // WALL_HEIGHT every other flat wall piece uses.
+  farEndWallHeight?: number;
 }
 
 export const BALL_RADIUS = 0.02; // matches course/layout.py -- ~real golf ball radius
@@ -181,6 +251,15 @@ export function defaultAimAngle(hole: Hole): number {
   return THREE.MathUtils.degToRad(hole.segments[0].angleDeg);
 }
 
+/** True for any non-flat terrain type -- a single shared check so adding
+ * a new terrain type (as 'gradient' was) only ever means updating this
+ * one function, not re-finding every `=== 'hills' || === 'slope'`
+ * repeated inline across course.ts by hand (a real risk the first time a
+ * third terrain type got added, hence this existing now). */
+export function hasTerrain(seg: HoleSegment): boolean {
+  return seg.terrain === 'hills' || seg.terrain === 'slope' || seg.terrain === 'gradient';
+}
+
 /** Resolves a 0..1 fraction of the WHOLE path into a world position and
  * that point's local segment heading/half-width -- used for obstacle
  * placement so a wall/ramp on a bent hole orients to the segment it's
@@ -202,7 +281,7 @@ export function resolvePathFraction(
   // only {position, angleRad, laneHalfWidth} is unaffected -- these are
   // additive, not a signature change.
   segmentLocalU: number;
-  terrain?: 'flat' | 'hills' | 'slope';
+  terrain?: 'flat' | 'hills' | 'slope' | 'gradient';
   terrainAmplitude?: number;
   terrainLean?: number;
 } {
@@ -289,24 +368,41 @@ export function cameraFraming(
 // that too many holes could be straight-shot in 1-2 strokes regardless of
 // their par label -- every hole below either gained a real decision point
 // (a precision gap, a second hazard, a genuine risk/reward fork) or was
-// reviewed and kept as-is because it already had one. See this session's
-// own plan doc for the full per-hole rationale.
-//   H1 3.6m straight, center bunker:       par 3 (was 2, then 3.0m)
-//   H2 3.9m bend, V-taper, bumper:         par 4 (was 2, then 3) -- "Bank Shot"
-//   H3 4.0m S-curve, timed gate:           par 4 (was 3) -- "Zigzag Lane"
-//   H4 4.9m hills (varied shapes)+ramp:    par 4 -- "Rolling Hills"
-//   H5 5.1m U-shape, real water opening:   par 4 -- "Island Cove"
-//   H6 7.0m windmills+slalom+V-taper:      par 5 (was 4) -- "Gauntlet Run"
-//   H7 5.2m dogleg, timed gates, bumper:   par 4 -- "Dogleg Boomerang"
-//   H8 3.1m single beam crossing:          par 3 (was 4, then 5) -- "Balancing Act"
-//   H9 4.5m 3 sweeping sliders+bend:       par 4 -- "Side to Side"
+// reviewed and kept as-is because it already had one.
+//   H1  5.0m straight, center bunker:      par 3 -- "The Long Green"
+//   H2  4.1m bend, V-taper, 2 bumpers:     par 4 -- "Bank Shot"
+//   H3  4.2m S-curve, timed gate:          par 4 -- "Zigzag Lane"
+//   H4  4.9m hills (varied shapes)+ramp:   par 4 -- "Rolling Hills"
+//   H5  5.1m U-shape, real water opening:  par 4 -- "Island Cove"
+//   H6  7.0m windmills+slalom+V-taper:     par 5 -- "Gauntlet Run"
+//   H7  5.2m dogleg, timed gates, bumper:  par 4 -- "Dogleg Boomerang"
+//   H8  3.1m bumpy beam, open water both ends: par 3 -- "Balancing Act"
+//   H9  4.5m 3 sweeping sliders+bend:      par 4 -- "Side to Side"
 //   H10 8.5m full course, water+hills:     par 5 -- "The Finale"
 // Round total: 3+4+4+4+4+5+4+3+4+5 = 40
 //
-// H9 -- Side to Side is a new hole inserted directly before The Finale,
-// specifically so The Finale (this roster's own "greatest hits" closer)
-// always stays the LAST hole, same direct user request as the par-total
-// bump itself. Built around hazards.ts's new `spawnSlider` obstacle --
+// Two holes that briefly lived here (a bumper-field "Plinko Drop" and a
+// step-pyramid "Temple Climb") were removed entirely on direct user
+// follow-up ("i made the executive decision to remove holes plinko and
+// temple climb...those 2 are too hard to describe now") -- back to this
+// 10-hole/40-par shape. Their own dedicated terrain shapes (terrain.ts's
+// declineHeight/templeHeight, the 'decline'/'temple' terrain types, and
+// the HoleSegment-only terrainPeakU/podiumWalls fields that existed only
+// to support them) were removed along with the holes themselves rather
+// than left as dead code with zero remaining callers -- 'hills', 'slope',
+// and 'gradient' (Side to Side's own identity) are the only terrain types
+// actually used anywhere in this roster now. 2 of Plinko's own round
+// bumpers moved to Bank Shot instead (direct user request, this hole's
+// own final green now has 2 circular bumpers where there used to be
+// none); Balancing Act's beam picked up a "bumpy, not flat" lane texture
+// in the same pass, the one piece of Temple Climb's own identity the
+// user explicitly asked to keep ("make the thin narrow beam a bit
+// bumpy, kind of like how u did hole 10") even as the hole itself goes.
+//
+// Side to Side is a hole inserted directly before The Finale, specifically
+// so The Finale (this roster's own "greatest hits" closer) always stays
+// the LAST hole, same direct user request as the par-total bump itself.
+// Built around hazards.ts's new `spawnSlider` obstacle --
 // direct user request to "try the new obstacle ideas" -- a real barrier
 // that sweeps side-to-side ACROSS the lane on a fixed cycle, genuinely
 // distinct motion from every other obstacle in this roster (the windmill
@@ -322,16 +418,23 @@ export function cameraFraming(
 // uses) keeps this hole from reading as a plain straight shooting-gallery.
 export const HOLES: Hole[] = [
   {
-    // H1 -- The Long Green (easy, par 3, was par 2). Total 3.6m (was 3.0m
-    // -- direct user feedback that a hole literally named "Long" read as
-    // a tad short next to the rest of the roster; lengthened without
-    // touching anything else about its identity, still the one hazard-
-    // light "first hole," still a single straight run with one centered
-    // bunker). safeSandRadius (hazards.ts) caps this well under the 0.36
-    // lane half-width regardless, so the gap on each side is always real
-    // no matter how this radius gets tuned later.
+    // H1 -- The Long Green (easy, par 3, was par 2). Total 5.0m (was 4.0m,
+    // 3.6m, then 3.0m -- direct user follow-up: "long green can extend to
+    // 5.0m"). Lengthened without touching anything else about its
+    // identity, still the one hazard-light "first hole," still a single
+    // straight run with one centered bunker. safeSandRadius (hazards.ts)
+    // caps this well under the 0.36 lane half-width regardless, so the
+    // gap on each side is always real no matter how this radius gets
+    // tuned later. Now longer than a couple of this roster's own par-4
+    // holes (Bank Shot 4.1m, Zigzag Lane 4.2m) -- real par in mini golf
+    // doesn't strictly track physical length (a hazard-light par-3 can
+    // legitimately run longer than a hazard-dense par-4), so rather than
+    // force unrelated holes to also grow just to preserve a stricter
+    // ordering nobody asked for, the roster-wide length check was relaxed
+    // to compare each tier's own AVERAGE length, not a strict every-hole
+    // ordering (see tests/unit/coursePath.test.ts's own updated comment).
     name: 'The Long Green', par: 3, radius: 0.06,
-    segments: [{ length: 3.6, angleDeg: 7, laneHalfWidth: 0.36 }],
+    segments: [{ length: 5.0, angleDeg: 7, laneHalfWidth: 0.36 }],
     obstacles: [{ shape: 'sand', at: 0.55, radius: 0.14 }],
   },
   {
@@ -357,13 +460,18 @@ export const HOLES: Hole[] = [
     // Direct user feedback: "is bank shot hole 2 really a Bank Shot
     // hole?? ... make sure there are triangular corners which allows for
     // the ball to bounce well... make sure it feels like a BANK SHOT
-    // hole." Two real additions, both reusing already-proven patterns:
-    // (1) a round bumper (hazards.ts's new spawnBumper) tucked just
-    // inside the 45deg bend, opposite side from the existing diagonal
-    // wall, so a shot through the corner has something round to actually
-    // carom off, not just a flat wall and a bare perimeter corner; (2) the
-    // post-bend run now narrows in a step partway through (0.48 -> 0.33)
-    // -- a real V-funnel toward the cup, not a flat-width runout -- built
+    // hole." A round bumper was tried here (tucked just inside the 45deg
+    // bend) and then removed again on direct user follow-up ("bank shot
+    // ... can remove the orange CIRCULAR obstacle") -- that one, right
+    // next to the diagonal wall, competed with it rather than adding
+    // anything. Two NEW bumpers were added later near the cup instead
+    // (see the obstacles list below, Plinko Drop's own former bumpers
+    // relocated here after that hole was removed) -- different spot,
+    // different purpose (a final precision test right before the hole,
+    // not a second bank-off object next to the first). The post-bend run
+    // still narrows in a step partway through
+    // (0.48 -> 0.4) -- a real V-funnel toward the cup, not a flat-width
+    // runout -- built
     // as a second COLLINEAR segment at the exact same 45deg heading (a
     // pure width-step, the same already-proven-safe pattern Gauntlet/
     // Finale/Balancing Act's own straight width changes already use, zero
@@ -371,16 +479,43 @@ export const HOLES: Hole[] = [
     // unchanged (1.0+0.7=1.7, same as the old single segment), so every
     // existing obstacle's own "at" fraction still lands on the exact same
     // real-world point it always did.
+    // Total grew 3.9m -> 4.1m (final stretch 0.7 -> 0.9) purely so this
+    // hole's own length stays safely longer than The Long Green's (now
+    // 4.0m, direct user request) -- the "hole lengths increase with par
+    // tier" invariant this roster maintains. Every obstacle's own "at"
+    // fraction was recomputed against the new 4.1m total specifically to
+    // keep its REAL-WORLD position byte-for-byte identical to before
+    // (0.254->0.2416, 0.662->0.6297, 0.58->0.5517) -- nothing about this
+    // hole's actual already-verified geometry moved, only the total got a
+    // longer, untouched tail.
     name: 'Bank Shot', par: 4, radius: 0.06,
     segments: [
       { length: 2.2, angleDeg: 0, laneHalfWidth: 0.5 },
       { length: 1.0, angleDeg: 45, laneHalfWidth: 0.48 },
-      { length: 0.7, angleDeg: 45, laneHalfWidth: 0.4 },
+      { length: 0.9, angleDeg: 45, laneHalfWidth: 0.4 },
     ],
     obstacles: [
-      { shape: 'sand', at: 0.254, radius: 0.19, sandShape: 'square' },
-      { at: 0.662, lateralOffset: 0.18, length: 0.26 },
-      { shape: 'bumper', at: 0.58, lateralOffset: -0.25, radius: 0.055 },
+      { shape: 'sand', at: 0.2416, radius: 0.19, sandShape: 'square' },
+      // Direct user follow-up: "bank shot...can remove the orange
+      // CIRCULAR obstacle" -- the gameplay bumper is gone; the diagonal
+      // wall itself is this hole's one bank-off object now. Its own
+      // length extended a very small tad (0.26 -> 0.28, direct user
+      // request "JUST A VERY SMALL TAD BIT") -- still well under
+      // safeObstacleLength's own 0.30 ceiling at this lateralOffset/
+      // laneHalfWidth, so nothing gets silently clamped back down.
+      { at: 0.6297, lateralOffset: 0.18, length: 0.28 },
+      // Two round bumpers, direct user follow-up with an annotated
+      // screenshot circling two spots flanking the green right in front
+      // of the cup: "the bank shot hole can add 2 circular obstacle
+      // objects from the plinko hole onto bank shot hole." Plinko Drop
+      // itself is gone (removed the same pass), but the bumper shape/
+      // style it used lives on here -- same radius (0.05) as Plinko's own
+      // bumpers. Both sit on the final narrow stretch (seg2, laneHalfWidth
+      // 0.4, spanning 3.2m-4.1m), symmetric either side of the direct line
+      // to the cup, well clear of both the perimeter wall and each other
+      // at this lateralOffset/radius.
+      { shape: 'bumper', at: 0.9, lateralOffset: -0.18, radius: 0.05 },
+      { shape: 'bumper', at: 0.9, lateralOffset: 0.18, radius: 0.05 },
     ],
   },
   {
@@ -406,21 +541,30 @@ export const HOLES: Hole[] = [
     // obstacle's safety margin deliberately would -- a gate is allowed
     // that exception because it's never permanently closed, only on a
     // real timed cycle.
+    // Total grew 4.0m -> 4.2m (final stretch 1.3 -> 1.5) purely to stay
+    // strictly longer than The Long Green's own new 4.0m (direct user
+    // request) -- the two were an exact tie otherwise, breaking the
+    // roster's "par3 < par4 < par5" length invariant. Every obstacle's
+    // own "at" fraction recomputed against the new 4.2m total to keep its
+    // REAL-WORLD position identical to before (0.15->0.1429, 0.5->0.4762,
+    // 0.85->0.8095) -- nothing about this hole's actual geometry moved.
     name: 'Zigzag Lane', par: 4, radius: 0.055,
     segments: [
       { length: 1.3, angleDeg: -15, laneHalfWidth: 0.42 },
       { length: 1.4, angleDeg: 20, laneHalfWidth: 0.42 },
-      { length: 1.3, angleDeg: -10, laneHalfWidth: 0.42 },
+      { length: 1.5, angleDeg: -10, laneHalfWidth: 0.42 },
     ],
+    // A small rotating turntable used to sit early on the first bend here
+    // -- removed entirely on direct user follow-up ("remove the spinning
+    // lilypad in hole 3 zigzag please...i dont want it no mo"). It was
+    // the only hole in the roster still using it (Temple Climb's own
+    // turntable went with that hole's removal earlier this pass), so the
+    // whole mechanism (hazards.ts's spawnTurntable, the 'turntable'
+    // Obstacle shape, palette.ts's TURNTABLE_WEDGE_A/B) is gone too
+    // rather than left as dead code with zero remaining callers.
     obstacles: [
-      // A small rotating turntable (hazards.ts's new spawnTurntable) --
-      // direct user request, "a small rotating turntable section." Early
-      // on the first bend, well clear of both the gate and the sand, so
-      // a player has to read its spin right from the opening shot rather
-      // than only near the cup.
-      { shape: 'turntable', at: 0.15, radius: 0.12, speed: 1.4 },
-      { shape: 'gate', at: 0.5, lateralOffset: 0, length: 0.42, minGap: 0, period: 3.5, dutyCycle: 0.5, phase: 0 },
-      { shape: 'sand', at: 0.85, radius: 0.10, sandShape: 'square' },
+      { shape: 'gate', at: 0.4762, lateralOffset: 0, length: 0.42, minGap: 0, period: 3.5, dutyCycle: 0.5, phase: 0 },
+      { shape: 'sand', at: 0.8095, radius: 0.10, sandShape: 'square' },
     ],
   },
   {
@@ -491,8 +635,20 @@ export const HOLES: Hole[] = [
     // water hazard itself would need its own dedicated follow-up (either
     // a much larger hole, or new water-shape code that isn't a straight
     // beam rectangle).
+    // Direct user follow-up ("can u decrease the height of the barrier i
+    // circled in red so that its possible for a water hazard to open if
+    // the ball overshoots"): farEndWallHeight shrinks just the far-end
+    // cap behind the cup from the ordinary WALL_HEIGHT (0.1) down to
+    // 0.035 -- about a third as tall, low enough for a real hard-hit
+    // overshoot to clear it (same low-wall-as-curb physics this engine's
+    // own WALL_RESTITUTION bounce already allows) while a gentle putt
+    // still gets stopped. This hole's already-real surrounding water
+    // (elevated: true, above) is what that overshoot actually finds --
+    // no separate hazard needed, the water was always there, it just
+    // couldn't be reached from directly behind the pin before.
     name: 'Island Cove', par: 4, radius: 0.065,
     elevated: true,
+    farEndWallHeight: 0.035,
     segments: [
       { length: 1.6, angleDeg: 0, laneHalfWidth: 0.42 },
       { length: 1.8, angleDeg: 90, laneHalfWidth: 0.4 },
@@ -524,9 +680,9 @@ export const HOLES: Hole[] = [
     // cup -- same proven width-step pattern, zero new bend risk, total
     // length unchanged (1.2+0.7=1.9, same as the old single segment) so
     // every other obstacle's own fraction still lands exactly where it
-    // always did. A round bumper (hazards.ts's new spawnBumper) sits just
-    // past the hole's one real bend, tucked to one side, for a predictable
-    // carom through the turn instead of just a bare perimeter corner.
+    // always did. A round bumper sat just past the bend for a while and
+    // was removed again on direct user follow-up ("please remove the
+    // orange circular object in the gauntlet run hole").
     name: 'Gauntlet Run', par: 5, radius: 0.055,
     segments: [
       { length: 1.1, angleDeg: 10, laneHalfWidth: 0.42 },
@@ -536,11 +692,12 @@ export const HOLES: Hole[] = [
       { length: 1.2, angleDeg: -20, laneHalfWidth: 0.4 },
       { length: 0.7, angleDeg: -20, laneHalfWidth: 0.3 },
     ],
+    // Direct user follow-up: "please remove the orange circular object in
+    // the gauntlet run hole" -- the bumper near the bend is gone.
     obstacles: [
       { at: 0.14, lateralOffset: 0.16, length: 0.12 },
       { shape: 'windmill', at: 0.19, speed: 1.6 },
       { at: 0.24, lateralOffset: -0.16, length: 0.12 },
-      { shape: 'bumper', at: 0.37, lateralOffset: 0.18, radius: 0.05 },
       { shape: 'sand', at: 0.4371, radius: 0.19 },
       { shape: 'windmill', at: 0.5974, gapFraction: 0.5, speed: 2.4 },
       { shape: 'sand', at: 0.78, radius: 0.11 },
@@ -560,19 +717,26 @@ export const HOLES: Hole[] = [
     // verified clean and already a genuine timed-choice hole (commit to a
     // side before it's known which gate is still open).
     // Direct user request, emphasized more than Bank Shot/Gauntlet's own
-    // ("ESPECIALLY ROUND CORNERS...LIKE A BOOMERANG"): a round bumper
-    // (hazards.ts's new spawnBumper) right at the inside of the turn, sized
-    // noticeably bigger (0.08 vs the other two holes' 0.05/0.055) to make
-    // this roster's most emphatic "round corner" ask actually read as the
-    // most prominent one.
+    // ("ESPECIALLY ROUND CORNERS...LIKE A BOOMERANG"): the wall's own
+    // outer corner is genuinely rounded (roundOuterCorner, below -- the
+    // ACTUAL wall silhouette, not a separate object sitting near it). A
+    // gameplay bumper was tried here too and removed again on direct user
+    // follow-up ("dogleg boomerange can remove the orange CIRCULAR
+    // obstacle") -- the round corner itself is this hole's own answer to
+    // "round, not hard," it doesn't also need a second round object next
+    // to it.
     name: 'Dogleg Boomerang', par: 4, radius: 0.055,
     segments: [
       { length: 2.0, angleDeg: 0, laneHalfWidth: 0.5 },
-      { length: 3.2, angleDeg: 90, laneHalfWidth: 0.48 },
+      { length: 3.2, angleDeg: 90, laneHalfWidth: 0.48, roundOuterCorner: true },
     ],
+    // Direct user follow-up: "dogleg boomerange can remove the orange
+    // CIRCULAR obstacle" -- the gameplay bumper is gone. roundOuterCorner
+    // (above) stays -- that's the wall's own silhouette, a completely
+    // separate thing from the bumper obstacle this removes, see that
+    // field's own comment.
     obstacles: [
       { shape: 'sand', at: 0.19, radius: 0.21, sandShape: 'square' },
-      { shape: 'bumper', at: 0.39, lateralOffset: -0.22, radius: 0.08 },
       { shape: 'sand', at: 0.58, radius: 0.12 },
       { shape: 'gate', at: 0.73, lateralOffset: 0.2, length: 0.26, period: 5, dutyCycle: 0.5, phase: 0 },
       { shape: 'gate', at: 0.73, lateralOffset: -0.2, length: 0.26, period: 5, dutyCycle: 0.5, phase: 0.5 },
@@ -595,24 +759,94 @@ export const HOLES: Hole[] = [
     // this session, not something the user asked to remove. Still
     // fundamentally straight (all 0°) -- spawnBeamWater (hazards.ts)
     // needs every beam on one shared axis.
+    // Direct user follow-up: "hole 8 is way too easy to get a hole in 1
+    // in...maybe remove the back barrier so that the ball can
+    // potentially fall in the water if it gets overshot." The final
+    // green (seg2) used to be an ordinary walled segment, which meant
+    // the far-end cap wall (course.ts's own "only on the very last
+    // segment" rule) stopped anything past the cup dead -- a free,
+    // completely risk-free runout behind the pin. Marked walls:false
+    // here too (this roster's FIRST hole with two consecutive open
+    // segments, confirmed safe directly via the water-overlap test, not
+    // assumed): the exact same "any walls:false segment gets real
+    // flanking water instead of a wall" mechanism the beam itself
+    // already uses now also applies to this final green, which both
+    // removes the literal back barrier AND extends real water flanking
+    // its sides and past its true far end (the same fixed overrun
+    // spawnBeamWater already gives every open segment) -- an overshot
+    // or even a careless lateral miss on the approach can now genuinely
+    // find water, not just the one specific "overshoot past the cup"
+    // case asked for. The wind zone that used to sit over the beam is
+    // gone (direct user follow-up, "remove the wind stuff in hole 8");
+    // the sand bunker on the start green stays, this hole's one dry
+    // hazard before the real water risk takes over.
+    // A real chain of follow-ups after Plinko Drop and Temple Climb were
+    // both removed from the roster, each one catching something the last
+    // fix didn't: "make sure theres more water surrounding under and over
+    // the hole" (both open segments override spawnBeamWater's own shared
+    // defaults, waterHalfSpan/waterEndPadding in hazards.ts, bigger than
+    // the 1.1/0.6 every other open segment in the roster keeps) -- tried
+    // noticeably bigger (1.6/1.0), walked back once on "excess," then a
+    // top-down screenshot showed the REAL problem wasn't the size at all:
+    // the water's own outline was visibly stepped/notched, not a clean
+    // rectangle, because this hole's two open segments (the beam, then
+    // the final green) each used to compute their own water's lateral
+    // reach from only their OWN immediate neighbor's width -- the beam's
+    // widest immediate neighbor is the 0.45 start green, the final
+    // green's is the beam itself (0.13), so the two segments' own water
+    // sat at two different lateral offsets, a real seam right where they
+    // meet. Fixed at the actual source (course.ts's new
+    // openRunClearanceHalfWidth, see its own comment) -- both segments
+    // now resolve to the SAME clearance (the widest segment across their
+    // whole shared open run), so their independently-built water pieces
+    // line up into one seamless shape instead of two offset ones. A
+    // second, separate bug from the same screenshot: the far-end water
+    // cap (behind the cup) was sized off the wrong reference entirely
+    // (clearanceHalfWidth+0.08, close to the side water's own INNER edge)
+    // instead of matching how far out the side water's own OUTER edge
+    // actually reaches -- a visibly narrow "tail" sticking out past the
+    // green instead of a flush rectangle. Fixed in hazards.ts to reuse
+    // the side planes' own true outer-edge formula directly. With both
+    // real bugs fixed, 0.6/0.4 is the settled size -- real growth over
+    // the shared default's own absolute reach once clearanceHalfWidth is
+    // unified (0.45 for this whole run, wider than either segment used to
+    // compute alone), without the disproportionate "whole lake" look the
+    // bigger override numbers produced on top of the shape bug.
+    // Another direct follow-up, same message: "make the thin narrow beam
+    // a bit bumpy, kind of like how u did hole 10 which will be scrapped
+    // soon" -- the one piece of the now-removed Temple Climb's own
+    // identity worth keeping. The beam (seg1) gets real 'hills' terrain
+    // now, same mechanism (and proven-safe combination with walls:false)
+    // Temple Climb's own climb used, just at a much smaller amplitude
+    // (0.03, not 0.11) -- this beam is already a precision test at 0.13
+    // laneHalfWidth, a subtle texture reads as "uneven footing," not a
+    // second obstacle fighting the crossing itself.
+    // A real, confirmed bug found from an earlier screenshot, not the
+    // water itself: the wide gap between this narrow beam (0.13) and its
+    // much wider neighboring greens means spawnBeamWater's own bridging
+    // barrier (hazards.ts, the piece that closes the visual gap between a
+    // narrow lane and the water starting further out) ends up genuinely
+    // wide here, not a thin curb -- and at that size the dark chocolate-
+    // brown it used to be read as a flat muddy slab, not a shoreline
+    // ("why is there brown...unrealistic much??"). Fixed at the source
+    // (palette.ts's own WATER_BARRIER_TAN, was WATER_BARRIER_BROWN)
+    // rather than special-cased for this one hole -- a sandy tan reads as
+    // a real beach at any width this piece ends up, which also improves
+    // Island Cove's and The Finale's own (smaller, less noticeable)
+    // barriers for free.
     name: 'Balancing Act', par: 3, radius: 0.065,
     hasWaterHazard: true,
     segments: [
       { length: 0.9, angleDeg: 0, laneHalfWidth: 0.45 },
-      { length: 1.4, angleDeg: 0, laneHalfWidth: 0.13, walls: false },
-      { length: 0.8, angleDeg: 0, laneHalfWidth: 0.26 },
+      {
+        length: 1.4, angleDeg: 0, laneHalfWidth: 0.13, walls: false,
+        terrain: 'hills', terrainAmplitude: 0.03,
+        waterHalfSpan: 0.6, waterEndPadding: 0.4,
+      },
+      { length: 0.8, angleDeg: 0, laneHalfWidth: 0.26, walls: false, waterHalfSpan: 0.6, waterEndPadding: 0.4 },
     ],
     obstacles: [
       { shape: 'sand', at: 0.2, radius: 0.09 },
-      // A real, continuous sideways push while crossing the beam --
-      // direct user request, "especially for a hole like Balancing Act."
-      // Centered on the beam's own midpoint (1.6m of 3.1m total), using
-      // hazards.ts's dedicated safeWindRadius (NOT safeSandRadius -- this
-      // beam's 0.13 laneHalfWidth exactly equals MIN_OBSTACLE_GAP, which
-      // would otherwise clamp any requested wind radius down to its 0.05
-      // floor) so the zone can actually reach most of this narrow beam's
-      // real width, not just a token sliver of it.
-      { shape: 'wind', at: 0.52, radius: 0.12, windDirSign: 1 },
     ],
   },
   {
@@ -667,11 +901,37 @@ export const HOLES: Hole[] = [
     // obstacle here used to. Modest amplitude (0.08, below Finale's own
     // 0.09-0.11) -- this hole's identity is still the sliders, the lean
     // is a real but secondary layer on top, not a second Finale.
+    // Direct follow-up user request: the leaning terrain read as too
+    // similar to Rolling Hills' own bumpy 'hills' character -- "make the
+    // hilly portion more of a gradient...so its not the same type of hill
+    // like the rolling hills hole." First tried plain 'slope' (one
+    // perfectly smooth rise-and-fall) -- a SECOND follow-up request then
+    // asked for the actual missing piece: "wheres the gradient like calc
+    // 3 term texture that should be WAVY bump...not the same as hole 4
+    // and 12." A perfectly smooth slope wasn't actually distinct enough
+    // either -- terrain.ts's new 'gradient' (wavyGradientHeight) is a
+    // real third character: slopeHeight's own smooth envelope (an actual
+    // gradient, a real net rise/fall trend) with a smaller-scale, tapered
+    // multi-term wave texture layered on top of it (reusing bumpHeight's
+    // own 3-term sine construction, just at reduced amplitude) -- visibly
+    // textured/wavy, not a single featureless curve, but still a real
+    // gradient trend underneath, unlike Rolling Hills' own slope->bump->
+    // slope SEQUENCE or The Finale's pure bump-only weave. Same
+    // terrainLean/amplitude values as before, same taper-flush-at-both-
+    // ends guarantee every height function here already provides.
     name: 'Side to Side', par: 4, radius: 0.06,
     segments: [
       { length: 1.6, angleDeg: 0, laneHalfWidth: 0.45 },
-      { length: 0.85, angleDeg: 0, laneHalfWidth: 0.45, terrain: 'hills', terrainAmplitude: 0.08, terrainLean: -0.4 },
-      { length: 0.85, angleDeg: 0, laneHalfWidth: 0.45, terrain: 'hills', terrainAmplitude: 0.08, terrainLean: 0.4 },
+      { length: 0.85, angleDeg: 0, laneHalfWidth: 0.45, terrain: 'gradient', terrainAmplitude: 0.08, terrainLean: -0.4, framePostsAtStart: true },
+      // framePostsAtEnd -- direct user follow-up: "hole 11 (side to side)
+      // has uneven pillars on both ends of the bridge...ensure theyre
+      // both the same type of pillars." This segment's own far end feeds
+      // directly into the final -10deg bend, not a collinear join, which
+      // used to mean no posts at all there (framePostsAtStart only ever
+      // fires on a collinear join) -- framePostsAtEnd (course.ts) is a
+      // separate, additive block that fires regardless, so this end gets
+      // the exact same post style/height as the other.
+      { length: 0.85, angleDeg: 0, laneHalfWidth: 0.45, terrain: 'gradient', terrainAmplitude: 0.08, terrainLean: 0.4, framePostsAtEnd: true },
       { length: 1.2, angleDeg: -10, laneHalfWidth: 0.45 },
     ],
     obstacles: [

@@ -31,6 +31,11 @@ const held = new Set<string>();
 const triggered = new Set<string>();
 
 window.addEventListener('keydown', (e) => {
+  // Backspace now drives a real in-game action (backToAim) -- without
+  // this, some browsers treat it as "navigate back" when focus isn't in
+  // a text field, which would blow away the whole round's state. No
+  // other key here needs this (nothing else risks leaving the page).
+  if (e.code === 'Backspace') e.preventDefault();
   if (!held.has(e.code)) triggered.add(e.code);
   held.add(e.code);
 });
@@ -514,12 +519,52 @@ export class RoundController {
     this.phase = 'power';
     this.power = 0.01;
     this.powerHeldTime = 0;
-    this.hud.setPrompt('POWER -- Up/Down to adjust, Enter/Space to putt');
+    this.hud.setPrompt('POWER -- Up/Down to adjust, Backspace to re-aim, Enter/Space to putt');
     this.aimDial.hide();
+  }
+
+  /** Direct user request: "what if a user decides they wanna change the
+   * direction...they can use backspace maybe?" -- a real way back from
+   * the power phase into aim, not just forward-only commits. Deliberately
+   * NOT a call to enterAim() -- that resets aimOffset back to the hole's
+   * own default neutral heading (right for the真 start of a hole, wrong
+   * here: the player's own last aim choice, and however far the base has
+   * actually eased toward it, both need to survive the round trip
+   * untouched -- "going back to fix my aim" shouldn't throw it away and
+   * make them re-aim from scratch). Scoped to aim <-> power only, on
+   * purpose -- the precision phase is a timed-reaction mechanic (a
+   * sweeping needle, not a held value), and backing out of it mid-sweep
+   * to reconsider power would undercut the actual challenge it's testing.
+   */
+  private backToAim() {
+    this.phase = 'aim';
+    this.hud.setPrompt('AIM -- Left/Right or drag the dial, Enter/Space to confirm');
+    this.hud.clearPower();
+    this.aimDial.setValue(this.aimOffset); // already holds the player's own last choice, not reset
+    this.aimDial.show();
+    this.audio.play('uiConfirm');
+  }
+
+  /** Same round-trip idea as backToAim, one phase further along -- direct
+   * user follow-up: "there should be a backspace option from direction
+   * tilt meter back to power percentage." this.power already holds
+   * whatever the player last set it to (enterPrecision/resolvePrecision
+   * never touch it, only read it into confirmedPower), so re-showing the
+   * power meter from here is a real resume, not a reset back to 0.01. */
+  private backToPower() {
+    this.phase = 'power';
+    this.hud.clearPrecisionMeter();
+    this.hud.setPrompt('POWER -- Up/Down to adjust, Backspace to re-aim, Enter/Space to putt');
+    this.hud.setPower(this.power, powerToDistance(this.power), powerColor(this.power));
+    this.audio.play('uiConfirm');
   }
 
   private updatePower(dt: number) {
     if (this.checkBallDisturbedDuringStance()) return;
+    if (wasTriggered('Backspace')) {
+      this.backToAim();
+      return;
+    }
     const upHeld = isHeld('ArrowUp');
     const downHeld = isHeld('ArrowDown');
     this.powerHeldTime = upHeld || downHeld ? this.powerHeldTime + dt : 0;
@@ -563,6 +608,16 @@ export class RoundController {
     if (this.checkBallDisturbedDuringStance()) return;
 
     if (!this.precisionResolved) {
+      // Direct user follow-up: "there should be a backspace option from
+      // direction tilt meter back to power percentage." Only while the
+      // needle is still actively sweeping (not once it's actually locked
+      // in and the result is already showing -- backToPower's own job is
+      // "let me reconsider before this commits," not "undo a result
+      // that's already been computed and is just waiting to animate").
+      if (wasTriggered('Backspace')) {
+        this.backToPower();
+        return;
+      }
       this.precisionElapsed += dt;
       const needle = this.precisionSweepValue(this.precisionElapsed);
       this.hud.setPrecisionNeedle(needle);
@@ -729,7 +784,15 @@ export class RoundController {
       // Real golf scoring language instead of a flat "SUNK!" regardless of
       // how many strokes it took -- see scores.ts's scoringTerm/scoringColor.
       const term = scoringTerm(this.strokes, this.hole.par).toUpperCase();
-      const bannerText = wasNewBest ? `${term}! New best!` : `${term}!`;
+      // Direct user request: "bogey and above should NOT have an
+      // exclamation mark next to it...its not cool." Par-or-better (and
+      // Hole in One, which always overrides regardless of par) keeps the
+      // celebratory "!"; Bogey, Double Bogey, and every plain "+N" beyond
+      // that don't earn one. "New best!" itself is untouched either way --
+      // that's celebrating a real personal best, not the score's own
+      // quality, so it stays exclaimed even on an otherwise bogey result.
+      const termExclaim = this.strokes === 1 || this.strokes - this.hole.par <= 0 ? '!' : '';
+      const bannerText = wasNewBest ? `${term}${termExclaim} New best!` : `${term}${termExclaim}`;
       const bannerColor = scoringColor(this.strokes, this.hole.par);
 
       // The Finale's own "it gets pulled down" moment -- see ball.ts's
@@ -919,7 +982,20 @@ export class RoundController {
   // velocity, which this already catches.
   private checkBallDisturbedDuringStance(): boolean {
     const speed = ballSpeed(this.ball.body);
-    if (speed <= SETTLE_TIMEOUT_SPEED) return false;
+    if (speed <= SETTLE_TIMEOUT_SPEED) {
+      // Direct user request: "if the sweeper moves the ball...the robot
+      // should also adjust to the movement too." A slider's own push can
+      // nudge the ball without ever crossing the real "disturbed, reset
+      // to settling" threshold just below (that's reserved for a shove
+      // severe enough to restart the whole stroke) -- but a sub-threshold
+      // nudge still visibly moves the ball, so the robot's own stance
+      // (and the aim line, which reads this same ballXY) should keep
+      // following it live instead of standing frozen over empty space
+      // while the ball quietly drifts out from under it.
+      const pos = this.ball.body.translation();
+      this.ballXY = [pos.x, pos.z];
+      return false;
+    }
 
     this.phase = 'settling';
     this.settlingElapsed = 0;

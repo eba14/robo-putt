@@ -26,7 +26,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
-import { resolvePathFraction, walkSegments, HOLES as HOLES_DATA, STAGE_TEE_XY, BALL_RADIUS, type Hole } from '../../src/coursePath';
+import { resolvePathFraction, walkSegments, HOLES as HOLES_DATA, STAGE_TEE_XY, BALL_RADIUS, hasTerrain, type Hole } from '../../src/coursePath';
 import { safeObstacleLength, safeWindmillBladeHalfLength, safeBumperRadius, MIN_OBSTACLE_GAP } from '../../src/hazards';
 
 // Real, confirmed (not assumed): every ES module `import` statement in a
@@ -159,6 +159,37 @@ interface Anomaly {
  * margin for the post. */
 function obstacleExclusionZones(hole: Hole): { position: [number, number]; radius: number }[] {
   const zones: { position: [number, number]; radius: number }[] = [];
+  // A rounded outer corner (course.ts's own roundOuterCorner handling,
+  // Dogleg Boomerang) is a real static cylinder dropped on the bend's
+  // real miter point -- same "legitimate bounce off a real collider"
+  // reasoning as every other zone here. Re-derives the exact same line-
+  // line intersection math course.ts itself uses, independently (not
+  // shared code) -- same "catch real divergence, don't just trust it
+  // matches" principle this whole file's wallLines/hillySegmentRects
+  // already follow.
+  const { waypoints } = walkSegments(hole.segments, STAGE_TEE_XY);
+  for (let i = 1; i < waypoints.length - 1; i++) {
+    const prevSeg = hole.segments[i - 1];
+    const nextSeg = hole.segments[i];
+    if (!nextSeg.roundOuterCorner || prevSeg.angleDeg === nextSeg.angleDeg) continue;
+    const wp = waypoints[i];
+    const prevRad = THREE.MathUtils.degToRad(prevSeg.angleDeg);
+    const nextRad = THREE.MathUtils.degToRad(nextSeg.angleDeg);
+    const prevForward: [number, number] = [Math.cos(prevRad), Math.sin(prevRad)];
+    const nextForward: [number, number] = [Math.cos(nextRad), Math.sin(nextRad)];
+    const prevPerp: [number, number] = [-Math.sin(prevRad), Math.cos(prevRad)];
+    const nextPerp: [number, number] = [-Math.sin(nextRad), Math.cos(nextRad)];
+    const d = prevForward[0] * nextForward[1] - prevForward[1] * nextForward[0];
+    if (Math.abs(d) <= 1e-4) continue;
+    for (const side of [1, -1] as const) {
+      const p1: [number, number] = [wp[0] + prevPerp[0] * prevSeg.laneHalfWidth * side, wp[1] + prevPerp[1] * prevSeg.laneHalfWidth * side];
+      const p2: [number, number] = [wp[0] + nextPerp[0] * nextSeg.laneHalfWidth * side, wp[1] + nextPerp[1] * nextSeg.laneHalfWidth * side];
+      const t1 = ((p2[0] - p1[0]) * nextForward[1] - (p2[1] - p1[1]) * nextForward[0]) / d;
+      if (t1 <= 1e-4) continue;
+      const miter: [number, number] = [p1[0] + prevForward[0] * t1, p1[1] + prevForward[1] * t1];
+      zones.push({ position: miter, radius: 0.15 + 0.03 });
+    }
+  }
   for (const ob of hole.obstacles ?? []) {
     if (ob.shape === 'ramp') {
       const { position } = resolvePathFraction(hole.segments, STAGE_TEE_XY, ob.at);
@@ -403,7 +434,14 @@ function hillySegmentRects(hole: Hole): { center: [number, number]; dir: [number
   const rects: { center: [number, number]; dir: [number, number]; halfLen: number; halfWidth: number; amplitudeScale: number }[] = [];
   for (let i = 0; i < hole.segments.length; i++) {
     const seg = hole.segments[i];
-    if (seg.terrain !== 'hills' && seg.terrain !== 'slope') continue;
+    // Uses the SAME shared check course.ts itself uses (hasTerrain), not
+    // a hand-maintained list of terrain-type strings -- a real, confirmed
+    // gap found here: this used to only recognize 'hills'/'slope' by
+    // name, so a newly added terrain type could be judged against the
+    // strict FLAT-ground threshold below instead of this already-correct
+    // relaxed one, flagging completely normal hilly-terrain noise as a
+    // false "anomaly."
+    if (!hasTerrain(seg)) continue;
     const a = waypoints[i];
     const b = waypoints[i + 1];
     const rad = Math.atan2(b[1] - a[1], b[0] - a[0]);
